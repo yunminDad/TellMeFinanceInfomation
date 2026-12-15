@@ -18,7 +18,7 @@ if (-not (Test-Path ".git")) {
   git branch -M main
 }
 
-git config user.name "thkim73"
+git config user.name "yunminDad"
 git config user.email "thkim73@gmail.com"
 git add .
 git commit -m "feat: initial TellMeFinanceInfomation web app"
