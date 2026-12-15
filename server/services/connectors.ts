@@ -139,7 +139,7 @@ async function fetchFrankfurterFx(): Promise<{ snapshots: NewSnapshot[]; error?:
  * CPI, 고용지표, FOMC, 기준금리 발표 일시 수집
  */
 async function fetchFmpEconomicCalendar(): Promise<{ events: NewEvent[]; error?: string }> {
-  const apiKey = getConfigValue('FMP_API_KEY');
+  const apiKey = await getConfigValue('FMP_API_KEY');
   if (!apiKey) return { events: [] };
 
   try {
@@ -238,7 +238,7 @@ async function fetchFredData(): Promise<{
   events: NewEvent[];
   error?: string;
 }> {
-  const apiKey = getConfigValue('FRED_API_KEY');
+  const apiKey = await getConfigValue('FRED_API_KEY');
   if (!apiKey) return { snapshots: [], events: [] };
 
   const seriesList: Array<{
@@ -421,7 +421,7 @@ async function fetchFredData(): Promise<{
  * 4) 한국은행 ECOS API (한국 기준금리 722Y001 + 한국 CPI 901Y009 전년동월비 YoY %)
  */
 async function fetchEcosMetrics(): Promise<{ snapshots: NewSnapshot[]; error?: string }> {
-  const apiKey = getConfigValue('ECOS_API_KEY');
+  const apiKey = await getConfigValue('ECOS_API_KEY');
   if (!apiKey) return { snapshots: [] };
 
   const snapshots: NewSnapshot[] = [];
@@ -531,12 +531,12 @@ async function fetchKisCorporateEvents(): Promise<{
   coveredCategories: EventCategory[];
   error?: string;
 }> {
-  const appKey = getConfigValue('KIS_APP_KEY');
-  const appSecret = getConfigValue('KIS_APP_SECRET');
+  const appKey = await getConfigValue('KIS_APP_KEY');
+  const appSecret = await getConfigValue('KIS_APP_SECRET');
   if (!appKey || !appSecret) return { events: [], coveredCategories: [] };
 
   const baseUrl =
-    getConfigValue('KIS_ENV', 'prod') === 'mock'
+    (await getConfigValue('KIS_ENV', 'prod')) === 'mock'
       ? 'https://openapivts.koreainvestment.com:29443'
       : 'https://openapi.koreainvestment.com:9443';
 
@@ -757,7 +757,7 @@ async function fetchDataGoKrCorporateEvents(): Promise<{
   coveredCategories: EventCategory[];
   error?: string;
 }> {
-  const serviceKey = getConfigValue('DATA_GO_KR_API_KEY');
+  const serviceKey = await getConfigValue('DATA_GO_KR_API_KEY');
   if (!serviceKey) return { events: [], coveredCategories: [] };
 
   const encodedKey = serviceKey.includes('%') ? serviceKey : encodeURIComponent(serviceKey);
@@ -1274,7 +1274,7 @@ export async function syncAllFinancialData(options: { allowSampleSeed?: boolean 
     ...generateCentralBankSchedules(),
     ...generateHolidayEvents(years),
   ];
-  eventsUpserted += replaceSourceEventsInRange(
+  eventsUpserted += await replaceSourceEventsInRange(
     'calculated',
     `${currentYear - 1}-01-01`,
     `${currentYear + 1}-12-31`,
@@ -1285,7 +1285,7 @@ export async function syncAllFinancialData(options: { allowSampleSeed?: boolean 
   // 2) Frankfurter ECB 공식 환율 (KRW, JPY, CNY, EUR - 무료/무키 실시간+30일 히스토리)
   const fxRes = await fetchFrankfurterFx();
   if (fxRes.snapshots.length > 0) {
-    metricsRecorded += upsertMarketSnapshots(fxRes.snapshots);
+    metricsRecorded += await upsertMarketSnapshots(fxRes.snapshots);
     sourcesRun.push('Frankfurter(ECB) 공식 환율');
   }
   if (fxRes.error) errors.push(fxRes.error);
@@ -1293,8 +1293,8 @@ export async function syncAllFinancialData(options: { allowSampleSeed?: boolean 
   // 3) FMP 경제지표 캘린더 (키 있을 때)
   const fmpRes = await fetchFmpEconomicCalendar();
   if (fmpRes.events.length > 0) {
-    deleteSampleEventsByCategories(['economic']);
-    eventsUpserted += replaceSourceEventsInRange(
+    await deleteSampleEventsByCategories(['economic']);
+    eventsUpserted += await replaceSourceEventsInRange(
       'fmp',
       formatDate(addDays(today, -15)),
       formatDate(addDays(today, 60)),
@@ -1307,12 +1307,12 @@ export async function syncAllFinancialData(options: { allowSampleSeed?: boolean 
   // 4) FRED 미국 금리/CPI/실업률/고용 + 공식 발표일정 (키 있을 때)
   const fredRes = await fetchFredData();
   if (fredRes.snapshots.length > 0) {
-    deleteSampleSnapshotsByKeys(fredRes.snapshots.map((s) => s.metricKey));
-    metricsRecorded += upsertMarketSnapshots(fredRes.snapshots);
+    await deleteSampleSnapshotsByKeys(fredRes.snapshots.map((s) => s.metricKey));
+    metricsRecorded += await upsertMarketSnapshots(fredRes.snapshots);
   }
   if (fredRes.events.length > 0) {
-    deleteSampleEventsByCountryAndCategory('US', 'economic');
-    eventsUpserted += replaceSourceEventsInRange('fred', syncRangeStart, syncRangeEnd, fredRes.events);
+    await deleteSampleEventsByCountryAndCategory('US', 'economic');
+    eventsUpserted += await replaceSourceEventsInRange('fred', syncRangeStart, syncRangeEnd, fredRes.events);
   }
   if (fredRes.snapshots.length > 0 || fredRes.events.length > 0) {
     sourcesRun.push('FRED 연준 거시지표·발표일정');
@@ -1322,8 +1322,8 @@ export async function syncAllFinancialData(options: { allowSampleSeed?: boolean 
   // 5) 한국은행 ECOS 기준금리 + 한국 CPI YoY (키 있을 때)
   const ecosRes = await fetchEcosMetrics();
   if (ecosRes.snapshots.length > 0) {
-    deleteSampleSnapshotsByKeys(ecosRes.snapshots.map((s) => s.metricKey));
-    metricsRecorded += upsertMarketSnapshots(ecosRes.snapshots);
+    await deleteSampleSnapshotsByKeys(ecosRes.snapshots.map((s) => s.metricKey));
+    metricsRecorded += await upsertMarketSnapshots(ecosRes.snapshots);
     sourcesRun.push('한국은행 ECOS (기준금리·CPI)');
   }
   if (ecosRes.error) errors.push(ecosRes.error);
@@ -1331,8 +1331,8 @@ export async function syncAllFinancialData(options: { allowSampleSeed?: boolean 
   // 6) 한국투자증권 KIS 예탁원정보 6종 (키 있을 때)
   const kisRes = await fetchKisCorporateEvents();
   if (kisRes.events.length > 0) {
-    deleteSampleEventsByCategories(kisRes.coveredCategories);
-    eventsUpserted += replaceSourceEventsInRange(
+    await deleteSampleEventsByCategories(kisRes.coveredCategories);
+    eventsUpserted += await replaceSourceEventsInRange(
       'kis',
       formatDate(addDays(today, -15)),
       formatDate(addDays(today, 60)),
@@ -1345,8 +1345,8 @@ export async function syncAllFinancialData(options: { allowSampleSeed?: boolean 
   // 6-b) 공공데이터포털 주식배당정보 / 주식권리일정정보 (키 있을 때)
   const dataGoRes = await fetchDataGoKrCorporateEvents();
   if (dataGoRes.events.length > 0) {
-    deleteSampleEventsByCategories(dataGoRes.coveredCategories);
-    eventsUpserted += upsertEvents(dataGoRes.events);
+    await deleteSampleEventsByCategories(dataGoRes.coveredCategories);
+    eventsUpserted += await upsertEvents(dataGoRes.events);
     sourcesRun.push('공공데이터포털(금융위)');
   }
   if (dataGoRes.error) errors.push(dataGoRes.error);
@@ -1366,7 +1366,7 @@ export async function syncAllFinancialData(options: { allowSampleSeed?: boolean 
       return true;
     });
     if (sampleEventsToInsert.length > 0) {
-      eventsUpserted += upsertEvents(sampleEventsToInsert);
+      eventsUpserted += await upsertEvents(sampleEventsToInsert);
     }
     const realMetricKeys = new Set([
       ...fredRes.snapshots.map((s) => s.metricKey),
@@ -1374,7 +1374,7 @@ export async function syncAllFinancialData(options: { allowSampleSeed?: boolean 
     ]);
     const sampleSnapshotsToInsert = sample.snapshots.filter((s) => !realMetricKeys.has(s.metricKey));
     if (sampleSnapshotsToInsert.length > 0) {
-      metricsRecorded += upsertMarketSnapshots(sampleSnapshotsToInsert);
+      metricsRecorded += await upsertMarketSnapshots(sampleSnapshotsToInsert);
     }
   }
 
@@ -1382,7 +1382,7 @@ export async function syncAllFinancialData(options: { allowSampleSeed?: boolean 
     errors.length === 0 ? 'success' : sourcesRun.length > 0 ? 'partial' : 'error';
   const summary = `총 ${eventsUpserted}건 일정, ${metricsRecorded}건 지표 스냅샷 저장 (${sourcesRun.join(', ')})`;
 
-  insertFetchLog({
+  await insertFetchLog({
     startedAt,
     finishedAt: new Date().toISOString(),
     status,

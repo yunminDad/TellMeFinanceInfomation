@@ -11,23 +11,25 @@ function escapeHtml(s: string): string {
     .replace(/"/g, '&quot;');
 }
 
-export function buildFinanceReport(params: {
+export async function buildFinanceReport(params: {
   startDate: string;
   endDate: string;
   rangeLabel: string;
-}): {
+}): Promise<{
   subject: string;
   html: string;
   eventCount: number;
   unscheduledCount: number;
-} {
-  const scheduled = queryEvents({
-    startDate: params.startDate,
-    endDate: params.endDate,
-    includeUnscheduled: false,
-  });
-  const unscheduled = queryEvents({ onlyUnscheduled: true });
-  const snapshots = getLatestMarketSnapshots();
+}> {
+  const [scheduled, unscheduled, snapshots] = await Promise.all([
+    queryEvents({
+      startDate: params.startDate,
+      endDate: params.endDate,
+      includeUnscheduled: false,
+    }),
+    queryEvents({ onlyUnscheduled: true }),
+    getLatestMarketSnapshots(),
+  ]);
 
   const rates = snapshots.filter((s) => s.metricType === 'interest_rate');
   const fxRates = snapshots.filter((s) => s.metricType === 'fx_rate');
@@ -164,20 +166,20 @@ export async function sendFinanceReportEmail(params: {
   endDate: string;
   rangeLabel: string;
 }): Promise<{ ok: boolean; recipient: string; subject: string; error?: string }> {
-  const recipient = (params.recipient || getConfigValue('MAIL_TO', 'thkim73@gmail.com')).trim();
-  const report = buildFinanceReport(params);
+  const recipient = (params.recipient || (await getConfigValue('MAIL_TO', 'thkim73@gmail.com'))).trim();
+  const report = await buildFinanceReport(params);
 
-  const host = getConfigValue('SMTP_HOST', 'smtp.gmail.com');
-  const port = Number(getConfigValue('SMTP_PORT', '587'));
-  const secure = getConfigValue('SMTP_SECURE', 'false') === 'true';
-  const user = getConfigValue('SMTP_USER');
-  const pass = getConfigValue('SMTP_PASS');
-  const fromName = getConfigValue('MAIL_FROM_NAME', 'TellMeFinanceInfomation');
+  const host = await getConfigValue('SMTP_HOST', 'smtp.gmail.com');
+  const port = Number(await getConfigValue('SMTP_PORT', '587'));
+  const secure = (await getConfigValue('SMTP_SECURE', 'false')) === 'true';
+  const user = await getConfigValue('SMTP_USER');
+  const pass = await getConfigValue('SMTP_PASS');
+  const fromName = await getConfigValue('MAIL_FROM_NAME', 'TellMeFinanceInfomation');
 
   if (!host || !user || !pass) {
     const errMsg =
       'SMTP 설정(SMTP_USER, SMTP_PASS)이 완료되지 않았습니다. [설정 > 이메일 발송]에서 Gmail 앱 비밀번호를 입력해 주세요.';
-    insertEmailLog({
+    await insertEmailLog({
       sentAt: new Date().toISOString(),
       recipient,
       subject: report.subject,
@@ -204,7 +206,7 @@ export async function sendFinanceReportEmail(params: {
       html: report.html,
     });
 
-    insertEmailLog({
+    await insertEmailLog({
       sentAt: new Date().toISOString(),
       recipient,
       subject: report.subject,
@@ -215,7 +217,7 @@ export async function sendFinanceReportEmail(params: {
     return { ok: true, recipient, subject: report.subject };
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : String(err);
-    insertEmailLog({
+    await insertEmailLog({
       sentAt: new Date().toISOString(),
       recipient,
       subject: report.subject,

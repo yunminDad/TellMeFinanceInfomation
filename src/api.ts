@@ -9,6 +9,7 @@ import type {
 
 async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
+    credentials: 'include',
     headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
     ...init,
   });
@@ -20,6 +21,20 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  getAuthStatus() {
+    return apiFetch<{ enabled: boolean; authenticated: boolean }>('/api/auth/status');
+  },
+
+  login(password: string) {
+    return apiFetch<{ ok: boolean; enabled: boolean }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ password }),
+    });
+  },
+
+  logout() {
+    return apiFetch<{ ok: boolean }>('/api/auth/logout', { method: 'POST' });
+  },
   getEvents(params: {
     startDate?: string;
     endDate?: string;

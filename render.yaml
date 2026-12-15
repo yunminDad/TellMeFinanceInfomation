@@ -1,0 +1,38 @@
+services:
+  - type: web
+    name: tellmefinanceinfomation
+    runtime: node
+    plan: free
+    autoDeploy: true
+    buildCommand: npm install --include=dev && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_VERSION
+        value: 22.14.0
+      - key: TURSO_DATABASE_URL
+        sync: false
+      - key: TURSO_AUTH_TOKEN
+        sync: false
+      - key: APP_PASSWORD
+        sync: false
+      - key: CRON_SECRET
+        generateValue: true
+      - key: FRED_API_KEY
+        sync: false
+      - key: ECOS_API_KEY
+        sync: false
+      - key: DATA_GO_KR_API_KEY
+        sync: false
+      - key: FMP_API_KEY
+        sync: false
+      - key: KIS_APP_KEY
+        sync: false
+      - key: KIS_APP_SECRET
+        sync: false
+      - key: SMTP_USER
+        value: thkim73@gmail.com
+      - key: SMTP_PASS
+        sync: false
+      - key: MAIL_TO
+        value: thkim73@gmail.com

@@ -8,18 +8,18 @@ interface GoogleTokens {
   expiry_date: number;
 }
 
-function getRedirectUri(): string {
-  return `${getAppBaseUrl()}/api/google/callback`;
+async function getRedirectUri(): Promise<string> {
+  return `${await getAppBaseUrl()}/api/google/callback`;
 }
 
-export function getGoogleAuthUrl(): string {
-  const clientId = getConfigValue('GOOGLE_CLIENT_ID');
+export async function getGoogleAuthUrl(): Promise<string> {
+  const clientId = await getConfigValue('GOOGLE_CLIENT_ID');
   if (!clientId) {
     throw new Error('GOOGLE_CLIENT_ID가 설정되지 않았습니다. [설정]에서 먼저 입력해 주세요.');
   }
   const params = new URLSearchParams({
     client_id: clientId,
-    redirect_uri: getRedirectUri(),
+    redirect_uri: await getRedirectUri(),
     response_type: 'code',
     scope: 'https://www.googleapis.com/auth/calendar.events',
     access_type: 'offline',
@@ -29,8 +29,8 @@ export function getGoogleAuthUrl(): string {
 }
 
 export async function exchangeGoogleCode(code: string): Promise<void> {
-  const clientId = getConfigValue('GOOGLE_CLIENT_ID');
-  const clientSecret = getConfigValue('GOOGLE_CLIENT_SECRET');
+  const clientId = await getConfigValue('GOOGLE_CLIENT_ID');
+  const clientSecret = await getConfigValue('GOOGLE_CLIENT_SECRET');
   if (!clientId || !clientSecret) {
     throw new Error('Google OAuth Client ID/Secret이 누락되었습니다.');
   }
@@ -42,7 +42,7 @@ export async function exchangeGoogleCode(code: string): Promise<void> {
       code,
       client_id: clientId,
       client_secret: clientSecret,
-      redirect_uri: getRedirectUri(),
+      redirect_uri: await getRedirectUri(),
       grant_type: 'authorization_code',
     }),
   });
@@ -57,21 +57,21 @@ export async function exchangeGoogleCode(code: string): Promise<void> {
     refresh_token?: string;
     expires_in: number;
   };
-  const existing = getStoredTokens();
+  const existing = await getStoredTokens();
   const tokens: GoogleTokens = {
     access_token: data.access_token,
     refresh_token: data.refresh_token ?? existing?.refresh_token,
     expiry_date: Date.now() + (data.expires_in - 60) * 1000,
   };
-  setSetting('GOOGLE_OAUTH_TOKENS', JSON.stringify(tokens));
+  await setSetting('GOOGLE_OAUTH_TOKENS', JSON.stringify(tokens));
 }
 
-export function disconnectGoogleCalendar(): void {
-  setSetting('GOOGLE_OAUTH_TOKENS', '');
+export async function disconnectGoogleCalendar(): Promise<void> {
+  await setSetting('GOOGLE_OAUTH_TOKENS', '');
 }
 
-function getStoredTokens(): GoogleTokens | null {
-  const raw = getSetting('GOOGLE_OAUTH_TOKENS');
+async function getStoredTokens(): Promise<GoogleTokens | null> {
+  const raw = await getSetting('GOOGLE_OAUTH_TOKENS');
   if (!raw) return null;
   try {
     return JSON.parse(raw) as GoogleTokens;
@@ -81,7 +81,7 @@ function getStoredTokens(): GoogleTokens | null {
 }
 
 async function getValidAccessToken(): Promise<string> {
-  const tokens = getStoredTokens();
+  const tokens = await getStoredTokens();
   if (!tokens) {
     throw new Error('Google Calendar가 아직 연결되지 않았습니다. [설정 > Google 연동]을 먼저 진행해 주세요.');
   }
@@ -92,8 +92,8 @@ async function getValidAccessToken(): Promise<string> {
     throw new Error('Google 인증이 만료되었습니다. [설정]에서 다시 연결해 주세요.');
   }
 
-  const clientId = getConfigValue('GOOGLE_CLIENT_ID');
-  const clientSecret = getConfigValue('GOOGLE_CLIENT_SECRET');
+  const clientId = await getConfigValue('GOOGLE_CLIENT_ID');
+  const clientSecret = await getConfigValue('GOOGLE_CLIENT_SECRET');
   const res = await fetch('https://oauth2.googleapis.com/token', {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -113,7 +113,7 @@ async function getValidAccessToken(): Promise<string> {
     refresh_token: tokens.refresh_token,
     expiry_date: Date.now() + (refreshed.expires_in - 60) * 1000,
   };
-  setSetting('GOOGLE_OAUTH_TOKENS', JSON.stringify(next));
+  await setSetting('GOOGLE_OAUTH_TOKENS', JSON.stringify(next));
   return next.access_token;
 }
 
@@ -175,7 +175,7 @@ export async function syncEventsToGoogleCalendar(
   events: FinanceEvent[]
 ): Promise<{ synced: number; failed: number; errors: string[] }> {
   const token = await getValidAccessToken();
-  const calendarId = encodeURIComponent(getConfigValue('GOOGLE_CALENDAR_ID', 'primary'));
+  const calendarId = encodeURIComponent(await getConfigValue('GOOGLE_CALENDAR_ID', 'primary'));
   const schedulable = events.filter((e) => Boolean(e.eventDate));
 
   let synced = 0;
@@ -208,7 +208,7 @@ export async function syncEventsToGoogleCalendar(
 
       const saved = (await res.json()) as { id?: string };
       if (saved.id) {
-        setEventGoogleId(ev.id, saved.id);
+        await setEventGoogleId(ev.id, saved.id);
       }
       synced++;
     } catch (err) {

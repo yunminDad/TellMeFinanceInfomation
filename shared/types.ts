@@ -97,6 +97,8 @@ export interface IntegrationStatus {
   googleCalendarConfigured: boolean;
   googleCalendarConnected: boolean;
   smtpConfigured: boolean;
+  dbMode?: 'turso' | 'local';
+  authEnabled?: boolean;
 }
 
 export interface SettingsPayload {

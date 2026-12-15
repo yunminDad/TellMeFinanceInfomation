@@ -4,6 +4,7 @@ import {
   CalendarCheck,
   Download,
   History,
+  LogOut,
   Mail,
   Plus,
   RefreshCw,
@@ -13,6 +14,7 @@ import { api } from './api';
 import { CalendarView } from './components/CalendarView';
 import { LowerPanels } from './components/LowerPanels';
 import { HistoryView } from './components/HistoryView';
+import { LoginGate } from './components/LoginGate';
 import {
   AddEventModal,
   EmailModal,
@@ -45,6 +47,9 @@ function monthBounds(year: number, month: number) {
 
 export const App: React.FC = () => {
   const now = new Date();
+  const [authChecked, setAuthChecked] = useState(false);
+  const [authEnabled, setAuthEnabled] = useState(false);
+  const [authenticated, setAuthenticated] = useState(true);
   const [activeTab, setActiveTab] = useState<'dashboard' | 'history'>('dashboard');
   const [year, setYear] = useState(now.getFullYear());
   const [month, setMonth] = useState(now.getMonth());
@@ -109,8 +114,27 @@ export const App: React.FC = () => {
   }, [bounds.gridStart, bounds.gridEnd, selectedCategories, selectedCountries, search, notify]);
 
   useEffect(() => {
+    api
+      .getAuthStatus()
+      .then((res) => {
+        setAuthEnabled(res.enabled);
+        setAuthenticated(res.authenticated);
+      })
+      .catch(() => {
+        setAuthenticated(true);
+      })
+      .finally(() => setAuthChecked(true));
+  }, []);
+
+  useEffect(() => {
+    if (!authChecked || !authenticated) return;
     loadData();
-  }, [loadData]);
+  }, [authChecked, authenticated, loadData]);
+
+  const handleLogout = async () => {
+    await api.logout();
+    setAuthenticated(false);
+  };
 
   const handleSyncAll = async () => {
     setSyncing(true);
@@ -180,6 +204,24 @@ export const App: React.FC = () => {
     );
   };
 
+  if (!authChecked) {
+    return (
+      <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#64748b' }}>
+        로딩 중...
+      </div>
+    );
+  }
+
+  if (authEnabled && !authenticated) {
+    return (
+      <LoginGate
+        onSuccess={() => {
+          setAuthenticated(true);
+        }}
+      />
+    );
+  }
+
   return (
     <div className="app-shell">
       <header className="topbar">
@@ -237,6 +279,11 @@ export const App: React.FC = () => {
           <button className="btn btn-dark" onClick={() => setShowSettingsModal(true)}>
             <Settings size={14} /> 설정
           </button>
+          {authEnabled && (
+            <button className="btn btn-dark" onClick={handleLogout} title="로그아웃">
+              <LogOut size={14} /> 로그아웃
+            </button>
+          )}
         </div>
       </header>
 
@@ -267,7 +314,9 @@ export const App: React.FC = () => {
                 샘플 데이터 모두 삭제
               </button>
             )}
-            <span>SQLite 로컬 자동 기록 · 모든 시각 KST 기준</span>
+            <span>
+              {status.dbMode === 'turso' ? 'Turso 클라우드 영구 DB' : 'SQLite 로컬 DB'} · 모든 시각 KST 기준
+            </span>
           </div>
         </div>
 

@@ -1,5 +1,5 @@
 import dotenv from 'dotenv';
-import { getAllStoredSettings, getSetting, setSetting } from './db.ts';
+import { getAllStoredSettings, getDbMode, getSetting, setSetting } from './db.ts';
 import type { IntegrationStatus, SettingsPayload } from '../shared/types.ts';
 
 dotenv.config();
@@ -38,30 +38,35 @@ const SECRET_KEYS = new Set<string>([
   'SMTP_PASS',
 ]);
 
-export function getConfigValue(key: string, fallback = ''): string {
-  const dbVal = getSetting(key);
+export async function getConfigValue(key: string, fallback = ''): Promise<string> {
+  const dbVal = await getSetting(key);
   if (dbVal !== undefined && dbVal !== '') return dbVal;
   const envVal = process.env[key];
   if (envVal !== undefined && envVal !== '') return envVal;
   return fallback;
 }
 
-export function getAppBaseUrl(): string {
-  return getConfigValue('APP_BASE_URL', `http://localhost:${getConfigValue('PORT', '3100')}`);
+export async function getAppBaseUrl(): Promise<string> {
+  const explicit = await getConfigValue('APP_BASE_URL');
+  if (explicit) return explicit.replace(/\/+$/, '');
+  const renderUrl = process.env.RENDER_EXTERNAL_URL?.trim();
+  if (renderUrl) return renderUrl.replace(/\/+$/, '');
+  const port = process.env.PORT || '3100';
+  return `http://localhost:${port}`;
 }
 
-export function saveSettings(payload: SettingsPayload): void {
+export async function saveSettings(payload: SettingsPayload): Promise<void> {
   for (const key of MANAGED_KEYS) {
     const val = payload[key];
     if (val === undefined) continue;
     // 마스킹된 값(••••)이 그대로 돌아온 경우 기존 시크릿 유지
     if (SECRET_KEYS.has(key) && val.includes('••••')) continue;
-    setSetting(key, val.trim());
+    await setSetting(key, val.trim());
   }
 }
 
-export function getSanitizedSettings(): Record<string, string> {
-  const stored = getAllStoredSettings();
+export async function getSanitizedSettings(): Promise<Record<string, string>> {
+  const stored = await getAllStoredSettings();
   const result: Record<string, string> = {};
   for (const key of MANAGED_KEYS) {
     const raw = stored[key] ?? process.env[key] ?? '';
@@ -85,20 +90,24 @@ export function getSanitizedSettings(): Record<string, string> {
   return result;
 }
 
-export function getIntegrationStatus(): IntegrationStatus {
-  const googleTokens = getSetting('GOOGLE_OAUTH_TOKENS');
+export async function getIntegrationStatus(): Promise<IntegrationStatus> {
+  const googleTokens = await getSetting('GOOGLE_OAUTH_TOKENS');
   return {
-    fmp: Boolean(getConfigValue('FMP_API_KEY')),
-    fred: Boolean(getConfigValue('FRED_API_KEY')),
-    ecos: Boolean(getConfigValue('ECOS_API_KEY')),
-    kis: Boolean(getConfigValue('KIS_APP_KEY') && getConfigValue('KIS_APP_SECRET')),
-    dataGoKr: Boolean(getConfigValue('DATA_GO_KR_API_KEY')),
+    fmp: Boolean(await getConfigValue('FMP_API_KEY')),
+    fred: Boolean(await getConfigValue('FRED_API_KEY')),
+    ecos: Boolean(await getConfigValue('ECOS_API_KEY')),
+    kis: Boolean((await getConfigValue('KIS_APP_KEY')) && (await getConfigValue('KIS_APP_SECRET'))),
+    dataGoKr: Boolean(await getConfigValue('DATA_GO_KR_API_KEY')),
     googleCalendarConfigured: Boolean(
-      getConfigValue('GOOGLE_CLIENT_ID') && getConfigValue('GOOGLE_CLIENT_SECRET')
+      (await getConfigValue('GOOGLE_CLIENT_ID')) && (await getConfigValue('GOOGLE_CLIENT_SECRET'))
     ),
     googleCalendarConnected: Boolean(googleTokens),
     smtpConfigured: Boolean(
-      getConfigValue('SMTP_HOST') && getConfigValue('SMTP_USER') && getConfigValue('SMTP_PASS')
+      (await getConfigValue('SMTP_HOST')) &&
+        (await getConfigValue('SMTP_USER')) &&
+        (await getConfigValue('SMTP_PASS'))
     ),
+    dbMode: getDbMode(),
+    authEnabled: Boolean(process.env.APP_PASSWORD?.trim()),
   };
 }

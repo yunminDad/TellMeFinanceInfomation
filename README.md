@@ -91,7 +91,7 @@ npm.cmd start
 cd C:\Work\TelMeFinaInfo
 git init
 git branch -M main
-git config user.name "thkim73"
+git config user.name "yunminDad"
 git config user.email "thkim73@gmail.com"
 git add .
 git commit -m "feat: initial TellMeFinanceInfomation web app"
@@ -100,3 +100,38 @@ git commit -m "feat: initial TellMeFinanceInfomation web app"
 git remote add origin https://github.com/<GitHub_Username>/TellMeFinanceInfomation.git
 git push -u origin main
 ```
+
+---
+
+## 무료 클라우드 배포 가이드 (Render + Turso + 비밀번호 잠금)
+
+내 PC를 꺼놓아도 **100% 무료(신용카드 등록 불필요)**로 외부에서 나만 접속하고, 데이터를 영구 저장하며, GitHub에 푸시할 때마다 자동 반영되도록 설정하는 방법입니다.
+
+### 1단계: Turso 영구 클라우드 DB 만들기 (무료 · 카드 불필요)
+1. https://turso.tech 접속 → **GitHub 계정으로 로그인**
+2. **Create Database** 클릭 → 이름 예: `tellmefinance` (리전: 가까운 Tokyo 등) 생성
+3. 생성된 DB 화면에서 아래 2개 값을 복사해 둡니다:
+   - **Database URL** (`libsql://tellmefinance-...turso.io`) → `TURSO_DATABASE_URL`
+   - **Generate Token** (Expiration: Never 선택) → `TURSO_AUTH_TOKEN`
+
+### 2단계: Render 무료 웹 서비스 연결 & 자동 배포 (무료 · 카드 불필요)
+1. https://render.com 접속 → **GitHub 계정으로 로그인**
+2. 상단 **New +** → **Blueprint** (또는 **Web Service**) 선택 → 본인 GitHub의 `TellMeFinanceInfomation` 저장소 선택
+   - *(Web Service로 직접 만들 경우)*
+     - **Build Command**: `npm install --include=dev && npm run build`
+     - **Start Command**: `npm start`
+     - **Instance Type**: `Free`
+3. **Environment Variables**에 아래 값을 입력하고 **Deploy** 클릭:
+   - `NODE_VERSION` = `22.14.0`
+   - `TURSO_DATABASE_URL` = *(1단계에서 복사한 `libsql://...` 주소)*
+   - `TURSO_AUTH_TOKEN` = *(1단계에서 복사한 토큰)*
+   - `APP_PASSWORD` = *(본인만 알 수 있는 접속 비밀번호 — 이 값을 넣으면 로그인 잠금이 자동 활성화됩니다!)*
+   - `FRED_API_KEY`, `ECOS_API_KEY`, `DATA_GO_KR_API_KEY` *(웹 UI `[설정]`에서도 언제든 추가·수정 가능하며 Turso에 영구 저장됩니다)*
+4. 배포 완료 후 발급되는 `https://tellmefinanceinfomation.onrender.com` 주소로 스마트폰·외부 PC 어디서나 접속!
+5. **자동 반영**: 앞으로 로컬 IDE에서 소스를 수정하고 `git push`만 하면 Render가 자동으로 다시 빌드·배포합니다.
+
+### 3단계 (선택): 매일 아침 자동 데이터 동기화 (GitHub Actions 무료)
+Render 무료 서버는 15분 미접속 시 절전되므로, 평일 아침마다 자동으로 최신 지표를 수집하고 싶다면 GitHub 저장소의 **`Settings > Secrets and variables > Actions > New repository secret`**에 아래 2개만 등록해 두면 `.github/workflows/daily-sync.yml`이 매일 평일 오전 07:30(KST)에 자동으로 동기화를 실행합니다.
+- `RENDER_APP_URL`: `https://본인앱주소.onrender.com`
+- `CRON_SECRET`: Render 환경 변수의 `CRON_SECRET` 값
+
