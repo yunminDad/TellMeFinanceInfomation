@@ -847,6 +847,8 @@ async function fetchKisCorporateEvents(): Promise<{
 
 /**
  * 5-b) 공공데이터포털 (data.go.kr) 금융위원회 주식배당정보(15043284) & 주식권리일정정보(15059609) V2 API
+ * - 금융위원회 1160100 API는 기준일자(basDt) 없이 호출하면 전체 기간 스캔으로 SERVICETIMEOUT_ERROR가 발생하므로
+ *   영업일 기준 T-1일부터 최근 영업일을 순차 조회해 최신 데이터를 안정적으로 가져옵니다.
  */
 async function fetchDataGoKrCorporateEvents(): Promise<{
   events: NewEvent[];
@@ -861,9 +863,29 @@ async function fetchDataGoKrCorporateEvents(): Promise<{
   const fmtYmd = (raw?: string) =>
     raw && raw.length >= 8 ? `${raw.slice(0, 4)}-${raw.slice(4, 6)}-${raw.slice(6, 8)}` : null;
 
+  // 최근 영업일 후보 (금융위 API는 영업일 기준 익일 오후 1시 이후 갱신 -> 전 영업일부터 최대 6영업일 탐색)
+  const getRecentBusinessDayYmds = (base: Date, count = 6): string[] => {
+    const out: string[] = [];
+    let offset = -1;
+    while (out.length < count && offset > -20) {
+      const d = addDays(base, offset);
+      const dow = d.getDay();
+      if (dow !== 0 && dow !== 6) {
+        out.push(formatDate(d).replace(/-/g, ''));
+      }
+      offset -= 1;
+    }
+    return out;
+  };
+
+  const recentBasDts = getRecentBusinessDayYmds(new Date(), 6);
+
   const extractDataGoKrError = (apiLabel: string, openApiId: string, status: number, text: string): string => {
     if (text.includes('SERVICE_KEY_IS_NOT_REGISTERED_ERROR')) {
-      return `${apiLabel}(${openApiId}) 활용신청 필요 (data.go.kr/data/${openApiId}/openapi.do)`;
+      return `${apiLabel}(${openApiId}) 활용신청 미완료 또는 승인 후 반영 대기(30분~2시간) — data.go.kr/data/${openApiId}/openapi.do`;
+    }
+    if (text.includes('SERVICETIMEOUT_ERROR')) {
+      return `${apiLabel} 금융위원회 서버 응답 지연(SERVICETIMEOUT_ERROR) — 잠시 후 재시도하세요`;
     }
     if (text.includes('LIMITED_NUMBER_OF_SERVICE_REQUESTS_EXCEEDS_ERROR')) {
       return `${apiLabel} 일일 호출 한도 초과`;
@@ -871,9 +893,72 @@ async function fetchDataGoKrCorporateEvents(): Promise<{
     const authMsgMatch = text.match(/<returnAuthMsg>([^<]+)<\/returnAuthMsg>/i);
     const errMsgMatch = text.match(/<errMsg>([^<]+)<\/errMsg>/i);
     if (authMsgMatch || errMsgMatch) {
-      return `${apiLabel} 인증 오류 (${authMsgMatch?.[1] || errMsgMatch?.[1]})`;
+      return `${apiLabel} 오류 (${errMsgMatch?.[1] || authMsgMatch?.[1]})`;
     }
     return `${apiLabel} HTTP ${status}`;
+  };
+
+  const fetchLatestByBasDt = async (
+    endpointUrls: string[],
+    apiLabel: string,
+    openApiId: string
+  ): Promise<{ items: Array<Record<string, string>>; basDt?: string; error?: string }> => {
+    let lastError: string | undefined;
+
+    for (const endpoint of endpointUrls) {
+      let endpointNotFound = false;
+
+      for (const basDt of recentBasDts) {
+        const url = `${endpoint}?serviceKey=${encodedKey}&resultType=json&numOfRows=100&pageNo=1&basDt=${basDt}`;
+        const res = await fetch(url, { signal: AbortSignal.timeout(12000) });
+        const text = await res.text();
+
+        if (!res.ok || !text.trim().startsWith('{')) {
+          if (res.status === 404 || text.includes('NO_OPENAPI_SERVICE_ERROR')) {
+            endpointNotFound = true;
+            lastError = extractDataGoKrError(apiLabel, openApiId, res.status, text);
+            break;
+          }
+          const errMsg = extractDataGoKrError(apiLabel, openApiId, res.status, text);
+          // 키 미등록 / 한도 초과는 날짜를 바꿔도 동일하므로 즉시 중단
+          if (
+            text.includes('SERVICE_KEY_IS_NOT_REGISTERED_ERROR') ||
+            text.includes('LIMITED_NUMBER_OF_SERVICE_REQUESTS_EXCEEDS_ERROR')
+          ) {
+            return { items: [], error: errMsg };
+          }
+          lastError = errMsg;
+          continue;
+        }
+
+        const json = JSON.parse(text) as {
+          response?: {
+            header?: { resultCode?: string; resultMsg?: string };
+            body?: { items?: { item?: Array<Record<string, string>> | Record<string, string> } | string };
+          };
+        };
+
+        if (json.response?.header?.resultCode && json.response.header.resultCode !== '00') {
+          lastError = `${apiLabel} 오류 (${json.response.header.resultCode}: ${json.response.header.resultMsg || ''})`;
+          continue;
+        }
+
+        const rawItemsContainer = json.response?.body?.items;
+        const rawItem =
+          rawItemsContainer && typeof rawItemsContainer === 'object' ? rawItemsContainer.item : undefined;
+        const items = Array.isArray(rawItem) ? rawItem : rawItem ? [rawItem] : [];
+
+        if (items.length > 0) {
+          return { items, basDt };
+        }
+      }
+
+      if (!endpointNotFound) {
+        break;
+      }
+    }
+
+    return { items: [], error: lastError };
   };
 
   const events: NewEvent[] = [];
@@ -882,23 +967,15 @@ async function fetchDataGoKrCorporateEvents(): Promise<{
 
   // 1) 금융위원회_주식배당정보 V2 (15043284)
   try {
-    const url = `https://apis.data.go.kr/1160100/GetStocDiviInfoService_V2/getDiviInfo_V2?serviceKey=${encodedKey}&resultType=json&numOfRows=60&pageNo=1`;
-    const res = await fetch(url, { signal: AbortSignal.timeout(10000) });
-    const text = await res.text();
-    if (!res.ok || !text.trim().startsWith('{')) {
-      errs.push(extractDataGoKrError('주식배당정보', '15043284', res.status, text));
+    const divRes = await fetchLatestByBasDt(
+      ['https://apis.data.go.kr/1160100/GetStocDiviInfoService_V2/getDiviInfo_V2'],
+      '주식배당정보',
+      '15043284'
+    );
+    if (divRes.error) {
+      errs.push(divRes.error);
     } else {
-      const json = JSON.parse(text) as {
-        response?: {
-          header?: { resultCode?: string; resultMsg?: string };
-          body?: { items?: { item?: Array<Record<string, string>> } };
-        };
-      };
-      if (json.response?.header?.resultCode && json.response.header.resultCode !== '00') {
-        errs.push(`주식배당정보 오류 (${json.response.header.resultCode}: ${json.response.header.resultMsg || ''})`);
-      }
-      const items = json.response?.body?.items?.item ?? [];
-      for (const row of items) {
+      for (const row of divRes.items) {
         const name = (row.stckIssuCmpyNm ?? '').trim();
         const dt = fmtYmd(row.dvdnBasDt);
         if (!name) continue;
@@ -915,7 +992,7 @@ async function fetchDataGoKrCorporateEvents(): Promise<{
           isAllDay: true,
           importance: 'medium',
           companyName: name,
-          description: `공공데이터포털 금융위원회 주식배당정보 (현금배당: ${row.stckGenrDvdnAmt || '-'}원, 지급일: ${row.cashDvdnPayDt || '미정'})`,
+          description: `공공데이터포털 금융위원회 주식배당정보 (기준일 ${divRes.basDt ?? '-'} / 현금배당: ${row.stckGenrDvdnAmt || '-'}원, 지급일: ${row.cashDvdnPayDt || '미정'})`,
           source: 'data_go_kr',
           isSample: false,
         });
@@ -947,26 +1024,21 @@ async function fetchDataGoKrCorporateEvents(): Promise<{
 
   // 2) 금융위원회_주식권리일정정보 V2 (15059609) - 증자/합병/분할/액면교체/감자/배당
   try {
-    const url = `https://apis.data.go.kr/1160100/GetStocRighScheService_V2/getRighExerReasSche_V2?serviceKey=${encodedKey}&resultType=json&numOfRows=60&pageNo=1`;
-    const res = await fetch(url, { signal: AbortSignal.timeout(10000) });
-    const text = await res.text();
-    if (!res.ok || !text.trim().startsWith('{')) {
-      errs.push(extractDataGoKrError('주식권리일정정보', '15059609', res.status, text));
+    const righRes = await fetchLatestByBasDt(
+      [
+        'https://apis.data.go.kr/1160100/GetStocRighScheService_V2/getRighExerReasSche_V2',
+        'https://apis.data.go.kr/1160100/GetStocRighScheService_V2/getRighExerReasSche',
+      ],
+      '주식권리일정정보',
+      '15059609'
+    );
+    if (righRes.error) {
+      errs.push(righRes.error);
     } else {
-      const json = JSON.parse(text) as {
-        response?: {
-          header?: { resultCode?: string; resultMsg?: string };
-          body?: { items?: { item?: Array<Record<string, string>> } };
-        };
-      };
-      if (json.response?.header?.resultCode && json.response.header.resultCode !== '00') {
-        errs.push(`주식권리일정정보 오류 (${json.response.header.resultCode}: ${json.response.header.resultMsg || ''})`);
-      }
-      const items = json.response?.body?.items?.item ?? [];
-      for (const row of items) {
-        const name = (row.stckIssuCmpyNm ?? row.issuCmpyNm ?? '').trim();
+      for (const row of righRes.items) {
+        const name = (row.stckIssuCmpyNm ?? row.issuCmpyNm ?? row.isuNm ?? row.korSecnNm ?? '').trim();
         const reason = (row.rghExrcRsnCdNm ?? row.righExerReasCdNm ?? '권리행사').trim();
-        const dt = fmtYmd(row.rghExrcSttDt ?? row.righExerSttDt ?? row.basDt);
+        const dt = fmtYmd(row.rghExrcSttDt ?? row.righExerSttDt ?? row.righExerBgnDt ?? row.basDt ?? row.basDd);
         const endDt = fmtYmd(row.rghExrcEndDt ?? row.righExerEndDt);
         if (!name) continue;
 
@@ -1002,7 +1074,7 @@ async function fetchDataGoKrCorporateEvents(): Promise<{
           isAllDay: true,
           importance: 'medium',
           companyName: name,
-          description: `공공데이터포털 금융위원회 주식권리일정정보 (${reason})`,
+          description: `공공데이터포털 금융위원회 주식권리일정정보 (${reason}, 기준일 ${righRes.basDt ?? '-'})`,
           source: 'data_go_kr',
           isSample: false,
         });
