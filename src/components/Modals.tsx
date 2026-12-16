@@ -1,15 +1,27 @@
 import React, { useEffect, useState } from 'react';
-import { CalendarPlus, Download, ExternalLink, Mail, Save, Send, Trash2, X } from 'lucide-react';
+import {
+  CalendarPlus,
+  Download,
+  ExternalLink,
+  Mail,
+  RefreshCw,
+  Save,
+  Send,
+  Trash2,
+  X,
+} from 'lucide-react';
 import { api, buildGoogleQuickAddUrl } from '../api';
 import {
   CATEGORY_META,
   COUNTRY_META,
   type CountryCode,
+  type DiagnosticSourceId,
   type EventCategory,
   type FinanceEvent,
   type ImportanceLevel,
   type IntegrationStatus,
   type SettingsPayload,
+  type SourceDiagnostic,
 } from '../../shared/types';
 
 export const EventDetailModal: React.FC<{
@@ -370,20 +382,57 @@ export const SettingsModal: React.FC<{
   status: IntegrationStatus;
   onClose: () => void;
   onSaved: (settings: Record<string, string>, status: IntegrationStatus) => void;
+  onSaveAndSync?: () => Promise<void>;
   onNotify: (msg: string, isError?: boolean) => void;
-}> = ({ settings, status, onClose, onSaved, onNotify }) => {
+}> = ({ settings, status, onClose, onSaved, onSaveAndSync, onNotify }) => {
   const [form, setForm] = useState<Record<string, string>>({ ...settings });
   const [tab, setTab] = useState<'apis' | 'google' | 'email'>('apis');
   const [saving, setSaving] = useState(false);
 
   const setVal = (key: string, val: string) => setForm((p) => ({ ...p, [key]: val }));
 
-  const handleSave = async () => {
+  const getDiag = (id: DiagnosticSourceId): SourceDiagnostic | undefined =>
+    status.sources?.find((s) => s.id === id);
+
+  const renderKeyBadge = (id: DiagnosticSourceId) => {
+    const diag = getDiag(id);
+    if (!diag) return null;
+    const originText =
+      diag.keyOrigin === 'db' ? 'DB 저장' : diag.keyOrigin === 'env' ? '환경변수' : '';
+    if (diag.state === 'missing_key') {
+      return <span className="key-badge missing_key">미등록</span>;
+    }
+    if (diag.state === 'error') {
+      return <span className="key-badge error">오류{originText ? ` (${originText})` : ''}</span>;
+    }
+    if (diag.state === 'pending') {
+      return (
+        <span className="key-badge pending">
+          등록됨 · 동기화 필요{originText ? ` (${originText})` : ''}
+        </span>
+      );
+    }
+    return <span className="key-badge ok">정상{originText ? ` (${originText})` : ''}</span>;
+  };
+
+  const renderErrorHint = (id: DiagnosticSourceId) => {
+    const diag = getDiag(id);
+    if (!diag || diag.state !== 'error') return null;
+    return <div className="field-error-hint">원인: {diag.message}</div>;
+  };
+
+  const handleSave = async (runSyncAfter = false) => {
     setSaving(true);
     try {
       const res = await api.saveSettings(form as SettingsPayload);
+      setForm({ ...res.settings });
       onSaved(res.settings, res.status);
-      onNotify('설정이 저장되었습니다. [데이터 동기화]를 눌러 반영하세요.');
+      if (runSyncAfter && onSaveAndSync) {
+        onNotify('설정이 저장되었습니다. 최신 데이터를 동기화합니다...');
+        await onSaveAndSync();
+      } else {
+        onNotify('설정이 저장되었습니다. [데이터 동기화]를 눌러 반영하세요.');
+      }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '설정 저장 실패', true);
     } finally {
@@ -393,7 +442,7 @@ export const SettingsModal: React.FC<{
 
   const handleConnectGoogle = async () => {
     try {
-      await handleSave();
+      await handleSave(false);
       const { url } = await api.getGoogleAuthUrl();
       window.open(url, '_blank', 'width=540,height=680');
     } catch (err) {
@@ -442,44 +491,64 @@ export const SettingsModal: React.FC<{
           {tab === 'apis' && (
             <div className="form-grid">
               <div className="field">
-                <label>FMP API Key (경제지표 캘린더: CPI/고용/금리)</label>
-                <input
-                  value={form.FMP_API_KEY || ''}
-                  onChange={(e) => setVal('FMP_API_KEY', e.target.value)}
-                  placeholder="financialmodelingprep.com 무료 키"
-                />
-              </div>
-              <div className="field">
-                <label>FRED API Key (미국 기준금리/거시지표)</label>
+                <div className="field-label-row">
+                  <label>FRED API Key (미국 기준금리/CPI/실업률)</label>
+                  {renderKeyBadge('fred')}
+                </div>
                 <input
                   value={form.FRED_API_KEY || ''}
                   onChange={(e) => setVal('FRED_API_KEY', e.target.value)}
                   placeholder="fred.stlouisfed.org 무료 키"
                 />
+                {renderErrorHint('fred')}
               </div>
               <div className="field">
-                <label>한국은행 ECOS API Key (한국 기준금리)</label>
+                <div className="field-label-row">
+                  <label>한국은행 ECOS API Key (한국 기준금리/CPI)</label>
+                  {renderKeyBadge('ecos')}
+                </div>
                 <input
                   value={form.ECOS_API_KEY || ''}
                   onChange={(e) => setVal('ECOS_API_KEY', e.target.value)}
                   placeholder="ecos.bok.or.kr 무료 키"
                 />
+                {renderErrorHint('ecos')}
               </div>
               <div className="field">
-                <label>공공데이터포털 API Key (금융위 배당/권리일정)</label>
+                <div className="field-label-row">
+                  <label>FMP API Key (경제지표 캘린더)</label>
+                  {renderKeyBadge('fmp')}
+                </div>
+                <input
+                  value={form.FMP_API_KEY || ''}
+                  onChange={(e) => setVal('FMP_API_KEY', e.target.value)}
+                  placeholder="financialmodelingprep.com 키"
+                />
+                {renderErrorHint('fmp')}
+              </div>
+              <div className="field">
+                <div className="field-label-row">
+                  <label>공공데이터포털 API Key (금융위 배당/권리일정)</label>
+                  {renderKeyBadge('data_go_kr')}
+                </div>
                 <input
                   value={form.DATA_GO_KR_API_KEY || ''}
                   onChange={(e) => setVal('DATA_GO_KR_API_KEY', e.target.value)}
                   placeholder="data.go.kr 인증키"
                 />
+                {renderErrorHint('data_go_kr')}
               </div>
               <div className="field">
-                <label>한국투자증권 KIS App Key (예탁원 6종 일정)</label>
+                <div className="field-label-row">
+                  <label>한국투자증권 KIS App Key (예탁원 6종 일정)</label>
+                  {renderKeyBadge('kis')}
+                </div>
                 <input
                   value={form.KIS_APP_KEY || ''}
                   onChange={(e) => setVal('KIS_APP_KEY', e.target.value)}
                   placeholder="apiportal.koreainvestment.com"
                 />
+                {renderErrorHint('kis')}
               </div>
               <div className="field">
                 <label>한국투자증권 KIS App Secret</label>
@@ -492,6 +561,12 @@ export const SettingsModal: React.FC<{
               <div className="field full">
                 <small>
                   * 환율(KRW·JPY·CNY·EUR)과 선물·옵션 만기일·FOMC/금통위 일정은 API 키 없이도 자동으로 수집/계산됩니다.
+                  <br />* 현재 저장소:{' '}
+                  <strong>
+                    {status.dbMode === 'turso'
+                      ? 'Turso 클라우드 영구 DB (웹에서 저장한 키가 재배포 후에도 유지됩니다)'
+                      : 'SQLite 로컬 DB (Render 등 클라우드에서는 환경변수 또는 Turso 연결 권장)'}
+                  </strong>
                 </small>
               </div>
             </div>
@@ -621,9 +696,19 @@ export const SettingsModal: React.FC<{
           <button className="btn" onClick={onClose}>
             닫기
           </button>
-          <button className="btn btn-primary" disabled={saving} onClick={handleSave}>
+          <button className="btn" disabled={saving} onClick={() => handleSave(false)}>
             <Save size={14} /> {saving ? '저장 중...' : '설정 저장'}
           </button>
+          {onSaveAndSync && (
+            <button
+              className="btn btn-primary"
+              disabled={saving}
+              onClick={() => handleSave(true)}
+            >
+              <RefreshCw size={14} className={saving ? 'spin' : ''} />
+              {saving ? '처리 중...' : '저장 후 바로 동기화'}
+            </button>
+          )}
         </div>
       </div>
     </div>

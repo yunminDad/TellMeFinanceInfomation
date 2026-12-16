@@ -1,28 +1,121 @@
 import React from 'react';
-import { ArrowDownRight, ArrowUpRight, Clock, Coins, Landmark, TrendingUp } from 'lucide-react';
+import {
+  AlertTriangle,
+  ArrowDownRight,
+  ArrowUpRight,
+  Clock,
+  Coins,
+  KeyRound,
+  Landmark,
+  RefreshCw,
+  Settings,
+  TrendingUp,
+} from 'lucide-react';
 import {
   CATEGORY_META,
   COUNTRY_META,
+  type DiagnosticSourceId,
   type FinanceEvent,
+  type IntegrationStatus,
   type MarketMetricSnapshot,
+  type SourceDiagnostic,
 } from '../../shared/types';
 
 interface LowerPanelsProps {
   snapshots: MarketMetricSnapshot[];
   unscheduledEvents: FinanceEvent[];
+  status: IntegrationStatus;
+  syncing: boolean;
   onInspectMetricHistory: (metricKey: string) => void;
   onSelectEvent: (ev: FinanceEvent) => void;
+  onOpenSettings: () => void;
+  onSyncAll: () => void;
 }
 
 export const LowerPanels: React.FC<LowerPanelsProps> = ({
   snapshots,
   unscheduledEvents,
+  status,
+  syncing,
   onInspectMetricHistory,
   onSelectEvent,
+  onOpenSettings,
+  onSyncAll,
 }) => {
   const rates = snapshots.filter((s) => s.metricType === 'interest_rate');
   const macros = snapshots.filter((s) => s.metricType === 'macro_latest');
   const fxRates = snapshots.filter((s) => s.metricType === 'fx_rate');
+
+  const getSource = (id: DiagnosticSourceId): SourceDiagnostic | undefined =>
+    status.sources?.find((s) => s.id === id);
+
+  const fredDiag = getSource('fred');
+  const ecosDiag = getSource('ecos');
+  const fxDiag = getSource('frankfurter');
+
+  const hasUsMacro = [...rates, ...macros].some((m) => m.country === 'US' && !m.isSample);
+  const hasKrMacro = [...rates, ...macros].some((m) => m.country === 'KR' && !m.isSample);
+
+  const renderSourceNotice = (
+    flag: string,
+    title: string,
+    diag: SourceDiagnostic | undefined,
+    hasRealData: boolean
+  ) => {
+    if (!diag) return null;
+    if (diag.state === 'ok' && hasRealData) return null;
+
+    const tone =
+      diag.state === 'missing_key'
+        ? 'warn'
+        : diag.state === 'error'
+          ? 'error'
+          : 'pending';
+
+    return (
+      <div key={diag.id} className={`inline-notice ${tone}`}>
+        <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8 }}>
+          {diag.state === 'missing_key' ? (
+            <KeyRound size={15} style={{ marginTop: 2, flexShrink: 0 }} />
+          ) : diag.state === 'error' ? (
+            <AlertTriangle size={15} style={{ marginTop: 2, flexShrink: 0 }} />
+          ) : (
+            <RefreshCw size={15} style={{ marginTop: 2, flexShrink: 0 }} />
+          )}
+          <div>
+            <strong>
+              {flag} {title}:{' '}
+              {diag.state === 'missing_key'
+                ? 'API 키 미등록'
+                : diag.state === 'error'
+                  ? 'API 호출 오류'
+                  : '데이터 동기화 필요'}
+            </strong>
+            <div style={{ marginTop: 2, opacity: 0.9 }}>{diag.message}</div>
+          </div>
+        </div>
+        <div className="inline-notice-actions">
+          {diag.requiresKey && (diag.state === 'missing_key' || diag.state === 'error') && (
+            <button className="btn btn-sm" onClick={onOpenSettings}>
+              <Settings size={13} /> {diag.state === 'missing_key' ? '키 입력' : '키 확인'}
+            </button>
+          )}
+          {diag.state !== 'missing_key' && (
+            <button className="btn btn-sm btn-primary" disabled={syncing} onClick={onSyncAll}>
+              <RefreshCw size={13} className={syncing ? 'spin' : ''} /> 지금 동기화
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  };
+
+  const formatMetricDate = (m: MarketMetricSnapshot) => {
+    if (m.metricType === 'macro_latest' && /^\d{4}-\d{2}-01$/.test(m.asOfDate)) {
+      return `${m.asOfDate.slice(0, 7)}월분 (월간)`;
+    }
+    return m.asOfDate;
+  };
 
   const renderMetricCard = (m: MarketMetricSnapshot) => {
     const isUp = (m.changeValue ?? 0) > 0;
@@ -58,7 +151,7 @@ export const LowerPanels: React.FC<LowerPanelsProps> = ({
               '변동 없음'
             )}
           </span>
-          <span>{m.asOfDate}</span>
+          <span>{formatMetricDate(m)}</span>
         </div>
       </div>
     );
@@ -74,14 +167,20 @@ export const LowerPanels: React.FC<LowerPanelsProps> = ({
               <Landmark size={18} color="#1d4ed8" /> 기준금리 (미국·한국) & 주요 거시지표
             </h2>
             <span style={{ fontSize: 12, color: '#64748b' }}>
-              카드 클릭 시 과거 이력 차트 보기
+              기준금리 일별(FOMC·금통위 즉시 반영) · 거시지표 월간 최신 · 클릭 시 추이 차트
             </span>
           </div>
           <div className="card-body">
-            <div className="metric-cards">
-              {[...rates, ...macros].map(renderMetricCard)}
+            {(rates.length > 0 || macros.length > 0) && (
+              <div className="metric-cards">
+                {[...rates, ...macros].map(renderMetricCard)}
+              </div>
+            )}
+            <div className="inline-notices">
+              {renderSourceNotice('🇺🇸', '미국 기준금리·CPI·실업률 (FRED)', fredDiag, hasUsMacro)}
+              {renderSourceNotice('🇰🇷', '한국 기준금리·CPI (한국은행 ECOS)', ecosDiag, hasKrMacro)}
             </div>
-            {rates.length === 0 && macros.length === 0 && (
+            {rates.length === 0 && macros.length === 0 && !fredDiag && !ecosDiag && (
               <div style={{ color: '#64748b', fontSize: 13 }}>수집된 금리/지표 데이터가 없습니다.</div>
             )}
           </div>
@@ -97,8 +196,13 @@ export const LowerPanels: React.FC<LowerPanelsProps> = ({
             </span>
           </div>
           <div className="card-body">
-            <div className="metric-cards">{fxRates.map(renderMetricCard)}</div>
-            {fxRates.length === 0 && (
+            {fxRates.length > 0 && (
+              <div className="metric-cards">{fxRates.map(renderMetricCard)}</div>
+            )}
+            <div className="inline-notices">
+              {renderSourceNotice('🌐', 'ECB 공식 환율 (Frankfurter)', fxDiag, fxRates.length > 0)}
+            </div>
+            {fxRates.length === 0 && !fxDiag && (
               <div style={{ color: '#64748b', fontSize: 13 }}>
                 [데이터 동기화]를 눌러 최신 환율(KRW, JPY, CNY, EUR)을 불러오세요.
               </div>

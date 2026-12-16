@@ -1,4 +1,8 @@
-import { getConfigValue } from '../config.ts';
+import {
+  getConfigValue,
+  saveSourceDiagnostics,
+  type StoredSourceDiagnostic,
+} from '../config.ts';
 import {
   deleteSampleEventsByCategories,
   deleteSampleEventsByCountryAndCategory,
@@ -14,7 +18,13 @@ import {
   generateDerivativesExpirations,
   generateHolidayEvents,
 } from './derivatives.ts';
-import type { CountryCode, EventCategory, FinanceEvent, MarketMetricSnapshot } from '../../shared/types.ts';
+import type {
+  CountryCode,
+  DiagnosticSourceId,
+  EventCategory,
+  FinanceEvent,
+  MarketMetricSnapshot,
+} from '../../shared/types.ts';
 
 type NewEvent = Omit<FinanceEvent, 'fetchedAt' | 'updatedAt'>;
 type NewSnapshot = Omit<MarketMetricSnapshot, 'id' | 'recordedAt'>;
@@ -138,9 +148,13 @@ async function fetchFrankfurterFx(): Promise<{ snapshots: NewSnapshot[]; error?:
  * 2) Financial Modeling Prep (FMP) Economic Calendar API
  * CPI, 고용지표, FOMC, 기준금리 발표 일시 수집
  */
-async function fetchFmpEconomicCalendar(): Promise<{ events: NewEvent[]; error?: string }> {
+async function fetchFmpEconomicCalendar(): Promise<{
+  events: NewEvent[];
+  skipped?: boolean;
+  error?: string;
+}> {
   const apiKey = await getConfigValue('FMP_API_KEY');
-  if (!apiKey) return { events: [] };
+  if (!apiKey) return { events: [], skipped: true };
 
   try {
     const today = new Date();
@@ -148,7 +162,20 @@ async function fetchFmpEconomicCalendar(): Promise<{ events: NewEvent[]; error?:
     const to = formatDate(addDays(today, 60));
     const url = `https://financialmodelingprep.com/stable/economic-calendar?from=${from}&to=${to}&apikey=${encodeURIComponent(apiKey)}`;
     const res = await fetch(url, { signal: AbortSignal.timeout(12000) });
+    if (res.status === 401) {
+      return {
+        events: [],
+        error: 'FMP API 키 인증 실패 (HTTP 401) — 키 값이 올바른지 확인하세요.',
+      };
+    }
     if (res.status === 402 || res.status === 403) {
+      const bodyText = await res.text().catch(() => '');
+      if (bodyText.toLowerCase().includes('invalid api key')) {
+        return {
+          events: [],
+          error: `FMP API 키 인증 실패 (HTTP ${res.status}) — 키 값이 올바른지 확인하세요.`,
+        };
+      }
       return {
         events: [],
         error: `FMP 무료 플랜은 경제지표 캘린더 유료 제한(HTTP ${res.status}) — 미국 CPI/고용/GDP/PCE는 FRED 공식 API로 자동 수집됩니다.`,
@@ -230,29 +257,32 @@ async function fetchFmpEconomicCalendar(): Promise<{ events: NewEvent[]; error?:
 
 /**
  * 3) 미국 연준 FRED API (100% 무료)
- * - 기준금리(FEDFUNDS), 미국 CPI YoY(CPIAUCSL pc1), 실업률(UNRATE), 비농업고용 변동(PAYEMS chg)
+ * - 미국 기준금리: FOMC 목표금리 상단 일별(DFEDTARU) -> FOMC 발표 즉시 반영
+ * - 월간 거시지표: 미국 CPI YoY(CPIAUCSL pc1), 실업률(UNRATE), 비농업고용 변동(PAYEMS chg)
  * - 공식 발표일 캘린더: CPI(10), 고용지표 NFP/실업률(50), GDP(53), PCE 물가(54)
  */
 async function fetchFredData(): Promise<{
   snapshots: NewSnapshot[];
   events: NewEvent[];
+  skipped?: boolean;
   error?: string;
 }> {
   const apiKey = await getConfigValue('FRED_API_KEY');
-  if (!apiKey) return { snapshots: [], events: [] };
+  if (!apiKey) return { snapshots: [], events: [], skipped: true };
 
   const seriesList: Array<{
     seriesId: string;
     units?: string;
+    limit?: number;
     metricType: NewSnapshot['metricType'];
     metricKey: string;
     label: string;
     unit: string;
   }> = [
-    { seriesId: 'FEDFUNDS', metricType: 'interest_rate', metricKey: 'RATE_US', label: '미국 기준금리 (Fed Funds)', unit: '%' },
-    { seriesId: 'CPIAUCSL', units: 'pc1', metricType: 'macro_latest', metricKey: 'CPI_US', label: '미국 CPI (YoY)', unit: '%' },
-    { seriesId: 'UNRATE', metricType: 'macro_latest', metricKey: 'UNEMP_US', label: '미국 실업률 (UNRATE)', unit: '%' },
-    { seriesId: 'PAYEMS', units: 'chg', metricType: 'macro_latest', metricKey: 'NFP_US', label: '미국 비농업고용 변동 (NFP)', unit: '천명' },
+    { seriesId: 'DFEDTARU', limit: 120, metricType: 'interest_rate', metricKey: 'RATE_US', label: '미국 기준금리 (FOMC 상단)', unit: '%' },
+    { seriesId: 'CPIAUCSL', units: 'pc1', limit: 15, metricType: 'macro_latest', metricKey: 'CPI_US', label: '미국 CPI (YoY)', unit: '%' },
+    { seriesId: 'UNRATE', limit: 15, metricType: 'macro_latest', metricKey: 'UNEMP_US', label: '미국 실업률 (UNRATE)', unit: '%' },
+    { seriesId: 'PAYEMS', units: 'chg', limit: 15, metricType: 'macro_latest', metricKey: 'NFP_US', label: '미국 비농업고용 변동 (NFP)', unit: '천명' },
   ];
 
   const snapshots: NewSnapshot[] = [];
@@ -268,9 +298,23 @@ async function fetchFredData(): Promise<{
   for (const s of seriesList) {
     try {
       const unitsParam = s.units ? `&units=${s.units}` : '';
-      const url = `https://api.stlouisfed.org/fred/series/observations?series_id=${s.seriesId}${unitsParam}&api_key=${encodeURIComponent(apiKey)}&file_type=json&sort_order=desc&limit=15`;
+      const limit = s.limit ?? 15;
+      const url = `https://api.stlouisfed.org/fred/series/observations?series_id=${s.seriesId}${unitsParam}&api_key=${encodeURIComponent(apiKey)}&file_type=json&sort_order=desc&limit=${limit}`;
       const res = await fetch(url, { signal: AbortSignal.timeout(10000) });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) {
+        const errBody = await res.text().catch(() => '');
+        let detail = `HTTP ${res.status}`;
+        try {
+          const parsed = JSON.parse(errBody) as { error_message?: string };
+          if (parsed.error_message) detail = `${detail} (${parsed.error_message})`;
+        } catch {
+          // ignore non-json error body
+        }
+        if (res.status === 400 && detail.toLowerCase().includes('api_key')) {
+          throw new Error(`FRED API 키가 유효하지 않습니다 — ${detail}`);
+        }
+        throw new Error(detail);
+      }
       const json = (await res.json()) as {
         observations?: Array<{ date: string; value: string; realtime_start?: string }>;
       };
@@ -361,7 +405,20 @@ async function fetchFredData(): Promise<{
     try {
       const url = `https://api.stlouisfed.org/fred/release/dates?release_id=${rel.releaseId}&include_release_dates_with_no_data=true&realtime_start=${rStart}&realtime_end=${rEnd}&api_key=${encodeURIComponent(apiKey)}&file_type=json&sort_order=desc&limit=12`;
       const res = await fetch(url, { signal: AbortSignal.timeout(10000) });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) {
+        const errBody = await res.text().catch(() => '');
+        let detail = `HTTP ${res.status}`;
+        try {
+          const parsed = JSON.parse(errBody) as { error_message?: string };
+          if (parsed.error_message) detail = `${detail} (${parsed.error_message})`;
+        } catch {
+          // ignore non-json error body
+        }
+        if (res.status === 400 && detail.toLowerCase().includes('api_key')) {
+          throw new Error(`FRED API 키가 유효하지 않습니다 — ${detail}`);
+        }
+        throw new Error(detail);
+      }
       const json = (await res.json()) as { release_dates?: Array<{ date: string }> };
       const dates = json.release_dates ?? [];
 
@@ -420,25 +477,47 @@ async function fetchFredData(): Promise<{
 /**
  * 4) 한국은행 ECOS API (한국 기준금리 722Y001 + 한국 CPI 901Y009 전년동월비 YoY %)
  */
-async function fetchEcosMetrics(): Promise<{ snapshots: NewSnapshot[]; error?: string }> {
+async function fetchEcosMetrics(): Promise<{
+  snapshots: NewSnapshot[];
+  skipped?: boolean;
+  error?: string;
+}> {
   const apiKey = await getConfigValue('ECOS_API_KEY');
-  if (!apiKey) return { snapshots: [] };
+  if (!apiKey) return { snapshots: [], skipped: true };
 
   const snapshots: NewSnapshot[] = [];
   const errors: string[] = [];
   const today = new Date();
   const endYm = `${today.getFullYear()}${String(today.getMonth() + 1).padStart(2, '0')}`;
 
-  // 4-a) 한국 기준금리 (722Y001)
+  // 4-a) 한국 기준금리 일별 (722Y001/D, 금통위 결정 즉시 반영; 빈 응답 시 월별 M 폴백)
   try {
-    const startYm = `${today.getFullYear() - 1}01`;
-    const url = `https://ecos.bok.or.kr/api/StatisticSearch/${encodeURIComponent(apiKey)}/json/kr/1/24/722Y001/M/${startYm}/${endYm}/0101000`;
-    const res = await fetch(url, { signal: AbortSignal.timeout(10000) });
+    const startYmd = formatDate(addDays(today, -120)).replace(/-/g, '');
+    const endYmd = formatDate(today).replace(/-/g, '');
+    const dailyUrl = `https://ecos.bok.or.kr/api/StatisticSearch/${encodeURIComponent(apiKey)}/json/kr/1/200/722Y001/D/${startYmd}/${endYmd}/0101000`;
+    const res = await fetch(dailyUrl, { signal: AbortSignal.timeout(10000) });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const json = (await res.json()) as {
+    let json = (await res.json()) as {
       StatisticSearch?: { row?: Array<{ TIME: string; DATA_VALUE: string }> };
+      RESULT?: { CODE?: string; MESSAGE?: string };
     };
-    const rows = json.StatisticSearch?.row ?? [];
+    let rows = json.StatisticSearch?.row ?? [];
+    let isDaily = rows.length > 0;
+
+    // 일별 데이터 부재 시(INFO-200 등) 월별 폴백
+    if (!isDaily && json.RESULT?.CODE === 'INFO-200') {
+      const startYm = `${today.getFullYear() - 1}01`;
+      const monthlyUrl = `https://ecos.bok.or.kr/api/StatisticSearch/${encodeURIComponent(apiKey)}/json/kr/1/24/722Y001/M/${startYm}/${endYm}/0101000`;
+      const mRes = await fetch(monthlyUrl, { signal: AbortSignal.timeout(10000) });
+      if (mRes.ok) {
+        json = (await mRes.json()) as typeof json;
+        rows = json.StatisticSearch?.row ?? [];
+      }
+    }
+
+    if (rows.length === 0 && json.RESULT?.CODE) {
+      throw new Error(`${json.RESULT.CODE}: ${json.RESULT.MESSAGE || '인증키 또는 요청 오류'}`);
+    }
     for (let i = 0; i < rows.length; i++) {
       const r = rows[i];
       const val = Number(r.DATA_VALUE);
@@ -446,6 +525,7 @@ async function fetchEcosMetrics(): Promise<{ snapshots: NewSnapshot[]; error?: s
       const prev = i > 0 ? Number(rows[i - 1].DATA_VALUE) : undefined;
       const y = r.TIME.slice(0, 4);
       const m = r.TIME.slice(4, 6);
+      const d = isDaily && r.TIME.length >= 8 ? r.TIME.slice(6, 8) : '01';
       snapshots.push({
         metricType: 'interest_rate',
         metricKey: 'RATE_KR',
@@ -455,7 +535,7 @@ async function fetchEcosMetrics(): Promise<{ snapshots: NewSnapshot[]; error?: s
         unit: '%',
         changeValue: prev !== undefined ? Number((val - prev).toFixed(2)) : null,
         changePercent: prev && prev !== 0 ? Number((((val - prev) / prev) * 100).toFixed(2)) : null,
-        asOfDate: `${y}-${m}-01`,
+        asOfDate: `${y}-${m}-${d}`,
         source: 'ecos',
         isSample: false,
       });
@@ -472,8 +552,12 @@ async function fetchEcosMetrics(): Promise<{ snapshots: NewSnapshot[]; error?: s
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const json = (await res.json()) as {
       StatisticSearch?: { row?: Array<{ TIME: string; DATA_VALUE: string }> };
+      RESULT?: { CODE?: string; MESSAGE?: string };
     };
     const rows = json.StatisticSearch?.row ?? [];
+    if (rows.length === 0 && json.RESULT?.CODE) {
+      throw new Error(`${json.RESULT.CODE}: ${json.RESULT.MESSAGE || '인증키 또는 요청 오류'}`);
+    }
     const byYm = new Map<string, number>();
     for (const r of rows) {
       const v = Number(r.DATA_VALUE);
@@ -529,11 +613,12 @@ async function fetchEcosMetrics(): Promise<{ snapshots: NewSnapshot[]; error?: s
 async function fetchKisCorporateEvents(): Promise<{
   events: NewEvent[];
   coveredCategories: EventCategory[];
+  skipped?: boolean;
   error?: string;
 }> {
   const appKey = await getConfigValue('KIS_APP_KEY');
   const appSecret = await getConfigValue('KIS_APP_SECRET');
-  if (!appKey || !appSecret) return { events: [], coveredCategories: [] };
+  if (!appKey || !appSecret) return { events: [], coveredCategories: [], skipped: true };
 
   const baseUrl =
     (await getConfigValue('KIS_ENV', 'prod')) === 'mock'
@@ -551,7 +636,18 @@ async function fetchKisCorporateEvents(): Promise<{
       }),
       signal: AbortSignal.timeout(10000),
     });
-    if (!tokenRes.ok) throw new Error(`KIS 토큰 발급 실패 HTTP ${tokenRes.status}`);
+    if (!tokenRes.ok) {
+      const errText = await tokenRes.text().catch(() => '');
+      let reason = `HTTP ${tokenRes.status}`;
+      try {
+        const parsed = JSON.parse(errText) as { error_description?: string; msg1?: string };
+        const msg = parsed.error_description || parsed.msg1;
+        if (msg) reason = `${reason} (${msg})`;
+      } catch {
+        // ignore
+      }
+      throw new Error(`KIS 토큰 발급 실패 — App Key/Secret 확인 필요 (${reason})`);
+    }
     const tokenJson = (await tokenRes.json()) as { access_token?: string };
     const token = tokenJson.access_token;
     if (!token) throw new Error('KIS access_token 누락');
@@ -755,14 +851,30 @@ async function fetchKisCorporateEvents(): Promise<{
 async function fetchDataGoKrCorporateEvents(): Promise<{
   events: NewEvent[];
   coveredCategories: EventCategory[];
+  skipped?: boolean;
   error?: string;
 }> {
   const serviceKey = await getConfigValue('DATA_GO_KR_API_KEY');
-  if (!serviceKey) return { events: [], coveredCategories: [] };
+  if (!serviceKey) return { events: [], coveredCategories: [], skipped: true };
 
   const encodedKey = serviceKey.includes('%') ? serviceKey : encodeURIComponent(serviceKey);
   const fmtYmd = (raw?: string) =>
     raw && raw.length >= 8 ? `${raw.slice(0, 4)}-${raw.slice(4, 6)}-${raw.slice(6, 8)}` : null;
+
+  const extractDataGoKrError = (apiLabel: string, openApiId: string, status: number, text: string): string => {
+    if (text.includes('SERVICE_KEY_IS_NOT_REGISTERED_ERROR')) {
+      return `${apiLabel}(${openApiId}) 활용신청 필요 (data.go.kr/data/${openApiId}/openapi.do)`;
+    }
+    if (text.includes('LIMITED_NUMBER_OF_SERVICE_REQUESTS_EXCEEDS_ERROR')) {
+      return `${apiLabel} 일일 호출 한도 초과`;
+    }
+    const authMsgMatch = text.match(/<returnAuthMsg>([^<]+)<\/returnAuthMsg>/i);
+    const errMsgMatch = text.match(/<errMsg>([^<]+)<\/errMsg>/i);
+    if (authMsgMatch || errMsgMatch) {
+      return `${apiLabel} 인증 오류 (${authMsgMatch?.[1] || errMsgMatch?.[1]})`;
+    }
+    return `${apiLabel} HTTP ${status}`;
+  };
 
   const events: NewEvent[] = [];
   const covered = new Set<EventCategory>();
@@ -773,16 +885,18 @@ async function fetchDataGoKrCorporateEvents(): Promise<{
     const url = `https://apis.data.go.kr/1160100/GetStocDiviInfoService_V2/getDiviInfo_V2?serviceKey=${encodedKey}&resultType=json&numOfRows=60&pageNo=1`;
     const res = await fetch(url, { signal: AbortSignal.timeout(10000) });
     const text = await res.text();
-    if (!res.ok) {
-      if (text.includes('SERVICE_KEY_IS_NOT_REGISTERED_ERROR')) {
-        errs.push('주식배당정보(15043284) 활용신청 필요 (data.go.kr/data/15043284/openapi.do)');
-      } else {
-        errs.push(`주식배당정보 HTTP ${res.status}`);
-      }
+    if (!res.ok || !text.trim().startsWith('{')) {
+      errs.push(extractDataGoKrError('주식배당정보', '15043284', res.status, text));
     } else {
       const json = JSON.parse(text) as {
-        response?: { body?: { items?: { item?: Array<Record<string, string>> } } };
+        response?: {
+          header?: { resultCode?: string; resultMsg?: string };
+          body?: { items?: { item?: Array<Record<string, string>> } };
+        };
       };
+      if (json.response?.header?.resultCode && json.response.header.resultCode !== '00') {
+        errs.push(`주식배당정보 오류 (${json.response.header.resultCode}: ${json.response.header.resultMsg || ''})`);
+      }
       const items = json.response?.body?.items?.item ?? [];
       for (const row of items) {
         const name = (row.stckIssuCmpyNm ?? '').trim();
@@ -836,16 +950,18 @@ async function fetchDataGoKrCorporateEvents(): Promise<{
     const url = `https://apis.data.go.kr/1160100/GetStocRighScheService_V2/getRighExerReasSche_V2?serviceKey=${encodedKey}&resultType=json&numOfRows=60&pageNo=1`;
     const res = await fetch(url, { signal: AbortSignal.timeout(10000) });
     const text = await res.text();
-    if (!res.ok) {
-      if (text.includes('SERVICE_KEY_IS_NOT_REGISTERED_ERROR')) {
-        errs.push('주식권리일정정보(15059609) 활용신청 필요 (data.go.kr/data/15059609/openapi.do)');
-      } else {
-        errs.push(`주식권리일정정보 HTTP ${res.status}`);
-      }
+    if (!res.ok || !text.trim().startsWith('{')) {
+      errs.push(extractDataGoKrError('주식권리일정정보', '15059609', res.status, text));
     } else {
       const json = JSON.parse(text) as {
-        response?: { body?: { items?: { item?: Array<Record<string, string>> } } };
+        response?: {
+          header?: { resultCode?: string; resultMsg?: string };
+          body?: { items?: { item?: Array<Record<string, string>> } };
+        };
       };
+      if (json.response?.header?.resultCode && json.response.header.resultCode !== '00') {
+        errs.push(`주식권리일정정보 오류 (${json.response.header.resultCode}: ${json.response.header.resultMsg || ''})`);
+      }
       const items = json.response?.body?.items?.item ?? [];
       for (const row of items) {
         const name = (row.stckIssuCmpyNm ?? row.issuCmpyNm ?? '').trim();
@@ -1258,7 +1374,9 @@ export async function syncAllFinancialData(options: { allowSampleSeed?: boolean 
 }> {
   const startedAt = new Date().toISOString();
   const sourcesRun: string[] = [];
+  const skippedKeys: string[] = [];
   const errors: string[] = [];
+  const diagnostics: Partial<Record<DiagnosticSourceId, StoredSourceDiagnostic>> = {};
   let eventsUpserted = 0;
   let metricsRecorded = 0;
 
@@ -1274,13 +1392,20 @@ export async function syncAllFinancialData(options: { allowSampleSeed?: boolean 
     ...generateCentralBankSchedules(),
     ...generateHolidayEvents(years),
   ];
-  eventsUpserted += await replaceSourceEventsInRange(
+  const calcCount = await replaceSourceEventsInRange(
     'calculated',
     `${currentYear - 1}-01-01`,
     `${currentYear + 1}-12-31`,
     calcEvents
   );
+  eventsUpserted += calcCount;
   sourcesRun.push('선물·옵션/중앙은행/휴장일 계산엔진');
+  diagnostics.calculated = {
+    state: 'ok',
+    message: `정상 생성 (일정 ${calcCount}건)`,
+    eventsCount: calcCount,
+    checkedAt: new Date().toISOString(),
+  };
 
   // 2) Frankfurter ECB 공식 환율 (KRW, JPY, CNY, EUR - 무료/무키 실시간+30일 히스토리)
   const fxRes = await fetchFrankfurterFx();
@@ -1289,6 +1414,14 @@ export async function syncAllFinancialData(options: { allowSampleSeed?: boolean 
     sourcesRun.push('Frankfurter(ECB) 공식 환율');
   }
   if (fxRes.error) errors.push(fxRes.error);
+  diagnostics.frankfurter = fxRes.error
+    ? { state: 'error', message: fxRes.error, metricsCount: fxRes.snapshots.length, checkedAt: new Date().toISOString() }
+    : {
+        state: 'ok',
+        message: `정상 수집 (환율 스냅샷 ${fxRes.snapshots.length}건)`,
+        metricsCount: fxRes.snapshots.length,
+        checkedAt: new Date().toISOString(),
+      };
 
   // 3) FMP 경제지표 캘린더 (키 있을 때)
   const fmpRes = await fetchFmpEconomicCalendar();
@@ -1303,6 +1436,28 @@ export async function syncAllFinancialData(options: { allowSampleSeed?: boolean 
     sourcesRun.push('FMP 경제지표 캘린더');
   }
   if (fmpRes.error) errors.push(fmpRes.error);
+  if (fmpRes.skipped) {
+    skippedKeys.push('FMP');
+    diagnostics.fmp = {
+      state: 'missing_key',
+      message: 'FMP_API_KEY 미등록으로 건너뜀',
+      checkedAt: new Date().toISOString(),
+    };
+  } else if (fmpRes.error) {
+    diagnostics.fmp = {
+      state: 'error',
+      message: fmpRes.error,
+      eventsCount: fmpRes.events.length,
+      checkedAt: new Date().toISOString(),
+    };
+  } else {
+    diagnostics.fmp = {
+      state: 'ok',
+      message: `정상 수집 (경제일정 ${fmpRes.events.length}건)`,
+      eventsCount: fmpRes.events.length,
+      checkedAt: new Date().toISOString(),
+    };
+  }
 
   // 4) FRED 미국 금리/CPI/실업률/고용 + 공식 발표일정 (키 있을 때)
   const fredRes = await fetchFredData();
@@ -1318,6 +1473,36 @@ export async function syncAllFinancialData(options: { allowSampleSeed?: boolean 
     sourcesRun.push('FRED 연준 거시지표·발표일정');
   }
   if (fredRes.error) errors.push(fredRes.error);
+  if (fredRes.skipped) {
+    skippedKeys.push('FRED');
+    diagnostics.fred = {
+      state: 'missing_key',
+      message: 'FRED_API_KEY 미등록으로 건너뜀',
+      checkedAt: new Date().toISOString(),
+    };
+  } else if (fredRes.error) {
+    diagnostics.fred = {
+      state: 'error',
+      message: fredRes.error,
+      eventsCount: fredRes.events.length,
+      metricsCount: fredRes.snapshots.length,
+      checkedAt: new Date().toISOString(),
+    };
+  } else if (fredRes.snapshots.length === 0 && fredRes.events.length === 0) {
+    diagnostics.fred = {
+      state: 'error',
+      message: 'FRED API 응답에 유효한 데이터가 없습니다.',
+      checkedAt: new Date().toISOString(),
+    };
+  } else {
+    diagnostics.fred = {
+      state: 'ok',
+      message: `정상 수집 (일정 ${fredRes.events.length}건 · 지표 ${fredRes.snapshots.length}건)`,
+      eventsCount: fredRes.events.length,
+      metricsCount: fredRes.snapshots.length,
+      checkedAt: new Date().toISOString(),
+    };
+  }
 
   // 5) 한국은행 ECOS 기준금리 + 한국 CPI YoY (키 있을 때)
   const ecosRes = await fetchEcosMetrics();
@@ -1327,6 +1512,34 @@ export async function syncAllFinancialData(options: { allowSampleSeed?: boolean 
     sourcesRun.push('한국은행 ECOS (기준금리·CPI)');
   }
   if (ecosRes.error) errors.push(ecosRes.error);
+  if (ecosRes.skipped) {
+    skippedKeys.push('ECOS');
+    diagnostics.ecos = {
+      state: 'missing_key',
+      message: 'ECOS_API_KEY 미등록으로 건너뜀',
+      checkedAt: new Date().toISOString(),
+    };
+  } else if (ecosRes.error) {
+    diagnostics.ecos = {
+      state: 'error',
+      message: ecosRes.error,
+      metricsCount: ecosRes.snapshots.length,
+      checkedAt: new Date().toISOString(),
+    };
+  } else if (ecosRes.snapshots.length === 0) {
+    diagnostics.ecos = {
+      state: 'error',
+      message: '한국은행 ECOS 응답에 유효한 지표 데이터가 없습니다. (인증키 및 조회 기간 확인)',
+      checkedAt: new Date().toISOString(),
+    };
+  } else {
+    diagnostics.ecos = {
+      state: 'ok',
+      message: `정상 수집 (금리·CPI 스냅샷 ${ecosRes.snapshots.length}건)`,
+      metricsCount: ecosRes.snapshots.length,
+      checkedAt: new Date().toISOString(),
+    };
+  }
 
   // 6) 한국투자증권 KIS 예탁원정보 6종 (키 있을 때)
   const kisRes = await fetchKisCorporateEvents();
@@ -1341,6 +1554,28 @@ export async function syncAllFinancialData(options: { allowSampleSeed?: boolean 
     sourcesRun.push('한국투자증권 KIS 예탁원정보');
   }
   if (kisRes.error) errors.push(kisRes.error);
+  if (kisRes.skipped) {
+    skippedKeys.push('KIS');
+    diagnostics.kis = {
+      state: 'missing_key',
+      message: 'KIS_APP_KEY/SECRET 미등록으로 건너뜀',
+      checkedAt: new Date().toISOString(),
+    };
+  } else if (kisRes.error) {
+    diagnostics.kis = {
+      state: 'error',
+      message: kisRes.error,
+      eventsCount: kisRes.events.length,
+      checkedAt: new Date().toISOString(),
+    };
+  } else {
+    diagnostics.kis = {
+      state: 'ok',
+      message: `정상 수집 (국내 증권일정 ${kisRes.events.length}건)`,
+      eventsCount: kisRes.events.length,
+      checkedAt: new Date().toISOString(),
+    };
+  }
 
   // 6-b) 공공데이터포털 주식배당정보 / 주식권리일정정보 (키 있을 때)
   const dataGoRes = await fetchDataGoKrCorporateEvents();
@@ -1350,6 +1585,28 @@ export async function syncAllFinancialData(options: { allowSampleSeed?: boolean 
     sourcesRun.push('공공데이터포털(금융위)');
   }
   if (dataGoRes.error) errors.push(dataGoRes.error);
+  if (dataGoRes.skipped) {
+    skippedKeys.push('공공데이터포털');
+    diagnostics.data_go_kr = {
+      state: 'missing_key',
+      message: 'DATA_GO_KR_API_KEY 미등록으로 건너뜀',
+      checkedAt: new Date().toISOString(),
+    };
+  } else if (dataGoRes.error) {
+    diagnostics.data_go_kr = {
+      state: 'error',
+      message: dataGoRes.error,
+      eventsCount: dataGoRes.events.length,
+      checkedAt: new Date().toISOString(),
+    };
+  } else {
+    diagnostics.data_go_kr = {
+      state: 'ok',
+      message: `정상 수집 (배당·권리일정 ${dataGoRes.events.length}건)`,
+      eventsCount: dataGoRes.events.length,
+      checkedAt: new Date().toISOString(),
+    };
+  }
 
   // 7) 샘플 시드는 최초 빈 DB 부팅 시(allowSampleSeed=true)에만 1회 채움 -> 재동기화 시 구 샘플 부활 방지
   if (options.allowSampleSeed) {
@@ -1378,9 +1635,12 @@ export async function syncAllFinancialData(options: { allowSampleSeed?: boolean 
     }
   }
 
+  await saveSourceDiagnostics(diagnostics);
+
   const status: 'success' | 'partial' | 'error' =
     errors.length === 0 ? 'success' : sourcesRun.length > 0 ? 'partial' : 'error';
-  const summary = `총 ${eventsUpserted}건 일정, ${metricsRecorded}건 지표 스냅샷 저장 (${sourcesRun.join(', ')})`;
+  const skippedSuffix = skippedKeys.length > 0 ? ` · 키 미등록 건너뜀: ${skippedKeys.join(', ')}` : '';
+  const summary = `총 ${eventsUpserted}건 일정, ${metricsRecorded}건 지표 스냅샷 저장 (${sourcesRun.join(', ')})${skippedSuffix}`;
 
   await insertFetchLog({
     startedAt,

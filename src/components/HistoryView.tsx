@@ -1,21 +1,30 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Database, History, Mail, TrendingUp } from 'lucide-react';
+import { Activity, Database, History, Mail, RefreshCw, Settings, TrendingUp } from 'lucide-react';
 import { api } from '../api';
 import {
   COUNTRY_META,
   type EmailLog,
   type FetchLog,
+  type IntegrationStatus,
   type MarketMetricSnapshot,
 } from '../../shared/types';
 
 interface HistoryViewProps {
   initialMetricKey: string;
   latestSnapshots: MarketMetricSnapshot[];
+  status: IntegrationStatus;
+  syncing: boolean;
+  onOpenSettings: () => void;
+  onSyncAll: () => void;
 }
 
 export const HistoryView: React.FC<HistoryViewProps> = ({
   initialMetricKey,
   latestSnapshots,
+  status,
+  syncing,
+  onOpenSettings,
+  onSyncAll,
 }) => {
   const [selectedMetric, setSelectedMetric] = useState(
     initialMetricKey || latestSnapshots[0]?.metricKey || 'FX_USD_KRW'
@@ -230,6 +239,74 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
           </table>
         </div>
       </section>
+
+      {/* 현재 API 연동 진단 요약 */}
+      {status.sources && status.sources.length > 0 && (
+        <section className="card">
+          <div className="card-header">
+            <h2 className="card-title">
+              <Activity size={18} color="#1d4ed8" /> 데이터 소스별 연동 진단 (키 등록 여부 · 최근 결과)
+            </h2>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button className="btn btn-sm" onClick={onOpenSettings}>
+                <Settings size={13} /> API 키 설정
+              </button>
+              <button className="btn btn-sm btn-primary" disabled={syncing} onClick={onSyncAll}>
+                <RefreshCw size={13} className={syncing ? 'spin' : ''} /> 지금 동기화
+              </button>
+            </div>
+          </div>
+          <div style={{ overflowX: 'auto' }}>
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>데이터 소스</th>
+                  <th>API 키 상태</th>
+                  <th>수집 상태</th>
+                  <th>상세 원인 / 결과</th>
+                </tr>
+              </thead>
+              <tbody>
+                {status.sources.map((src) => (
+                  <tr key={src.id}>
+                    <td>
+                      <strong>{src.label}</strong>
+                      <div style={{ fontSize: 11.5, color: '#64748b' }}>{src.provides}</div>
+                    </td>
+                    <td style={{ whiteSpace: 'nowrap', fontSize: 12 }}>
+                      {!src.requiresKey ? (
+                        <span className="key-badge ok">키 불필요</span>
+                      ) : src.keyConfigured ? (
+                        <span className="key-badge ok">
+                          등록됨 ({src.keyOrigin === 'db' ? '웹 설정 DB' : '환경변수'})
+                        </span>
+                      ) : (
+                        <span className="key-badge missing_key">
+                          미등록 ({src.keyEnvNames.join(', ')})
+                        </span>
+                      )}
+                    </td>
+                    <td style={{ whiteSpace: 'nowrap' }}>
+                      <span className={`key-badge ${src.state}`}>
+                        {src.state === 'ok'
+                          ? '정상'
+                          : src.state === 'missing_key'
+                            ? '키 미등록'
+                            : src.state === 'pending'
+                              ? '동기화 필요'
+                              : 'API 오류'}
+                      </span>
+                    </td>
+                    <td style={{ fontSize: 12, color: src.state === 'error' ? '#b91c1c' : '#334155' }}>
+                      {src.message}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
 
       {/* 수집 이력 & 이메일 발송 이력 */}
       <div className="lower-section-grid">

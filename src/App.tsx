@@ -1,7 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  Activity,
   Calendar,
   CalendarCheck,
+  ChevronDown,
+  ChevronUp,
   Download,
   History,
   LogOut,
@@ -79,6 +82,7 @@ export const App: React.FC = () => {
   const [showEmailModal, setShowEmailModal] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [showAddModal, setShowAddModal] = useState(false);
+  const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [historyMetricKey, setHistoryMetricKey] = useState('FX_USD_KRW');
   const [toast, setToast] = useState<{ msg: string; error?: boolean } | null>(null);
 
@@ -192,6 +196,25 @@ export const App: React.FC = () => {
     [events, unscheduledEvents, latestSnapshots]
   );
 
+  const sourceList = status.sources ?? [];
+  const errorSourcesCount = sourceList.filter((s) => s.state === 'error').length;
+  const missingKeySourcesCount = sourceList.filter((s) => s.state === 'missing_key').length;
+  const pendingSourcesCount = sourceList.filter((s) => s.state === 'pending').length;
+
+  const pillClassForState = (state: string) => {
+    if (state === 'ok') return 'live';
+    if (state === 'missing_key') return 'warn';
+    if (state === 'pending') return 'pending';
+    return 'error';
+  };
+
+  const pillLabelForState = (state: string) => {
+    if (state === 'ok') return '정상';
+    if (state === 'missing_key') return '키 미등록';
+    if (state === 'pending') return '동기화 필요';
+    return '오류';
+  };
+
   const toggleCategory = (cat: EventCategory) => {
     setSelectedCategories((prev) =>
       prev.includes(cat) ? prev.filter((c) => c !== cat) : [...prev, cat]
@@ -291,15 +314,19 @@ export const App: React.FC = () => {
         {/* 연동 상태 스트립 */}
         <div className="status-strip">
           <div className="status-pills">
-            <span className="status-dot live">
-              <span className="dot" /> 환율(ECB) & 선물옵션/FOMC 계산기
-            </span>
-            <span className={`status-dot ${status.fmp ? 'live' : ''}`}>
-              <span className="dot" /> FMP 경제지표 {status.fmp ? '연결됨' : '미설정'}
-            </span>
-            <span className={`status-dot ${status.kis ? 'live' : ''}`}>
-              <span className="dot" /> 한투 KIS 증권일정 {status.kis ? '연결됨' : '미설정'}
-            </span>
+            {sourceList
+              .filter((s) => s.id !== 'calculated')
+              .map((src) => (
+                <button
+                  key={src.id}
+                  type="button"
+                  className={`status-dot ${pillClassForState(src.state)}`}
+                  title={`${src.label}: ${src.message} (클릭하면 상세 진단 열기)`}
+                  onClick={() => setShowDiagnostics((v) => !v)}
+                >
+                  <span className="dot" /> {src.shortLabel} · {pillLabelForState(src.state)}
+                </button>
+              ))}
             <span className={`status-dot ${status.googleCalendarConnected ? 'live' : ''}`}>
               <span className="dot" /> Google Calendar{' '}
               {status.googleCalendarConnected ? '연결됨' : '.ics 지원'}
@@ -308,7 +335,26 @@ export const App: React.FC = () => {
               <span className="dot" /> 이메일 {status.smtpConfigured ? '발송가능' : '미설정'}
             </span>
           </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => setShowDiagnostics((v) => !v)}
+              title="각 API 키 등록 여부와 오류 원인을 한눈에 확인합니다"
+            >
+              <Activity size={13} />
+              연동 진단
+              {errorSourcesCount > 0 ? (
+                <span className="key-badge error">오류 {errorSourcesCount}</span>
+              ) : missingKeySourcesCount > 0 ? (
+                <span className="key-badge missing_key">키 미등록 {missingKeySourcesCount}</span>
+              ) : pendingSourcesCount > 0 ? (
+                <span className="key-badge pending">동기화 필요 {pendingSourcesCount}</span>
+              ) : (
+                <span className="key-badge ok">정상</span>
+              )}
+              {showDiagnostics ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+            </button>
             {hasSampleData && (
               <button className="btn btn-danger btn-sm" onClick={handleClearSamples}>
                 샘플 데이터 모두 삭제
@@ -319,6 +365,114 @@ export const App: React.FC = () => {
             </span>
           </div>
         </div>
+
+        {/* 펼침형 연동 진단 보드 (키 미등록 / API 오류 / 동기화 필요를 한눈에 구분) */}
+        {showDiagnostics && sourceList.length > 0 && (
+          <section className="diagnostics-panel">
+            <div className="diagnostics-header">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13 }}>
+                <Activity size={15} color="#1d4ed8" />
+                <strong>데이터 소스별 연동 진단</strong>
+                <span style={{ color: '#64748b' }}>
+                  (API 키가 없는지 / 키는 있는데 호출 오류인지 즉시 확인)
+                </span>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <button className="btn btn-sm" onClick={() => setShowSettingsModal(true)}>
+                  <Settings size={13} /> API 키 설정
+                </button>
+                <button className="btn btn-sm btn-primary" disabled={syncing} onClick={handleSyncAll}>
+                  <RefreshCw size={13} className={syncing ? 'spin' : ''} /> 지금 동기화
+                </button>
+              </div>
+            </div>
+            <div style={{ overflowX: 'auto' }}>
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>데이터 소스</th>
+                    <th>API 키 상태</th>
+                    <th>수집 상태</th>
+                    <th>원인 / 상세</th>
+                    <th>조치</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {sourceList.map((src) => (
+                    <tr key={src.id}>
+                      <td>
+                        <strong>{src.label}</strong>
+                        <div style={{ fontSize: 11.5, color: '#64748b' }}>{src.provides}</div>
+                      </td>
+                      <td style={{ whiteSpace: 'nowrap', fontSize: 12 }}>
+                        {!src.requiresKey ? (
+                          <span className="key-badge ok">키 불필요</span>
+                        ) : src.keyConfigured ? (
+                          <span className="key-badge ok">
+                            등록됨 ({src.keyOrigin === 'db' ? '웹 설정 DB' : '환경변수'})
+                          </span>
+                        ) : (
+                          <span className="key-badge missing_key">
+                            미등록 ({src.keyEnvNames.join(', ')})
+                          </span>
+                        )}
+                      </td>
+                      <td style={{ whiteSpace: 'nowrap' }}>
+                        <span className={`key-badge ${src.state}`}>{pillLabelForState(src.state)}</span>
+                      </td>
+                      <td
+                        style={{
+                          fontSize: 12,
+                          color: src.state === 'error' ? '#b91c1c' : '#334155',
+                        }}
+                      >
+                        {src.message}
+                      </td>
+                      <td style={{ whiteSpace: 'nowrap' }}>
+                        {src.state === 'missing_key' ? (
+                          <button
+                            className="btn btn-sm"
+                            onClick={() => setShowSettingsModal(true)}
+                          >
+                            키 입력
+                          </button>
+                        ) : src.state === 'pending' ? (
+                          <button
+                            className="btn btn-sm btn-primary"
+                            disabled={syncing}
+                            onClick={handleSyncAll}
+                          >
+                            동기화
+                          </button>
+                        ) : src.state === 'error' ? (
+                          <div style={{ display: 'flex', gap: 6 }}>
+                            {src.requiresKey && (
+                              <button
+                                className="btn btn-sm"
+                                onClick={() => setShowSettingsModal(true)}
+                              >
+                                키 확인
+                              </button>
+                            )}
+                            <button
+                              className="btn btn-sm btn-primary"
+                              disabled={syncing}
+                              onClick={handleSyncAll}
+                            >
+                              재시도
+                            </button>
+                          </div>
+                        ) : (
+                          <span style={{ fontSize: 12, color: '#047857' }}>정상</span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        )}
 
         {activeTab === 'dashboard' ? (
           <>
@@ -343,17 +497,25 @@ export const App: React.FC = () => {
             <LowerPanels
               snapshots={latestSnapshots}
               unscheduledEvents={unscheduledEvents}
+              status={status}
+              syncing={syncing}
               onInspectMetricHistory={(key) => {
                 setHistoryMetricKey(key);
                 setActiveTab('history');
               }}
               onSelectEvent={setSelectedEvent}
+              onOpenSettings={() => setShowSettingsModal(true)}
+              onSyncAll={handleSyncAll}
             />
           </>
         ) : (
           <HistoryView
             initialMetricKey={historyMetricKey}
             latestSnapshots={latestSnapshots}
+            status={status}
+            syncing={syncing}
+            onOpenSettings={() => setShowSettingsModal(true)}
+            onSyncAll={handleSyncAll}
           />
         )}
       </main>
@@ -393,6 +555,7 @@ export const App: React.FC = () => {
             setSettings(s);
             setStatus(st);
           }}
+          onSaveAndSync={handleSyncAll}
           onNotify={notify}
         />
       )}

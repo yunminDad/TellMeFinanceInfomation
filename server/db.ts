@@ -723,3 +723,18 @@ export async function getAllStoredSettings(): Promise<Record<string, string>> {
   }
   return map;
 }
+
+export async function getActiveRealSources(): Promise<Set<string>> {
+  const [evRows, snapRows] = await Promise.all([
+    queryAll('SELECT DISTINCT source FROM events WHERE is_sample = 0'),
+    queryAll('SELECT DISTINCT source FROM market_snapshots WHERE is_sample = 0'),
+  ]);
+  const active = new Set<string>();
+  for (const r of evRows) {
+    if (r.source) active.add(String(r.source));
+  }
+  for (const r of snapRows) {
+    if (r.source) active.add(String(r.source));
+  }
+  return active;
+}

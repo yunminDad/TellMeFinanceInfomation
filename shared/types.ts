@@ -88,6 +88,33 @@ export interface EmailLog {
   errorMessage?: string | null;
 }
 
+export type SourceHealthState = 'ok' | 'missing_key' | 'error' | 'pending';
+
+export type DiagnosticSourceId =
+  | 'calculated'
+  | 'frankfurter'
+  | 'fred'
+  | 'ecos'
+  | 'fmp'
+  | 'kis'
+  | 'data_go_kr';
+
+export interface SourceDiagnostic {
+  id: DiagnosticSourceId;
+  label: string;
+  shortLabel: string;
+  provides: string;
+  requiresKey: boolean;
+  keyEnvNames: string[];
+  keyConfigured: boolean;
+  keyOrigin: 'db' | 'env' | 'none';
+  state: SourceHealthState;
+  message: string;
+  eventsCount?: number;
+  metricsCount?: number;
+  checkedAt?: string | null;
+}
+
 export interface IntegrationStatus {
   fmp: boolean;
   fred: boolean;
@@ -99,6 +126,7 @@ export interface IntegrationStatus {
   smtpConfigured: boolean;
   dbMode?: 'turso' | 'local';
   authEnabled?: boolean;
+  sources?: SourceDiagnostic[];
 }
 
 export interface SettingsPayload {
