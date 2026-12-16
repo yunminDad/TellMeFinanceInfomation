@@ -860,8 +860,11 @@ async function fetchDataGoKrCorporateEvents(): Promise<{
   if (!serviceKey) return { events: [], coveredCategories: [], skipped: true };
 
   const encodedKey = serviceKey.includes('%') ? serviceKey : encodeURIComponent(serviceKey);
-  const fmtYmd = (raw?: string) =>
-    raw && raw.length >= 8 ? `${raw.slice(0, 4)}-${raw.slice(4, 6)}-${raw.slice(6, 8)}` : null;
+  const fmtYmd = (raw?: string) => {
+    if (!raw || raw.length < 8) return null;
+    if (raw.startsWith('9999') || raw.startsWith('0000')) return null;
+    return `${raw.slice(0, 4)}-${raw.slice(4, 6)}-${raw.slice(6, 8)}`;
+  };
 
   // 최근 영업일 후보 (금융위 API는 영업일 기준 익일 오후 1시 이후 갱신 -> 전 영업일부터 최대 6영업일 탐색)
   const getRecentBusinessDayYmds = (base: Date, count = 6): string[] => {
@@ -901,7 +904,8 @@ async function fetchDataGoKrCorporateEvents(): Promise<{
   const fetchLatestByBasDt = async (
     endpointUrls: string[],
     apiLabel: string,
-    openApiId: string
+    openApiId: string,
+    extraQuery = ''
   ): Promise<{ items: Array<Record<string, string>>; basDt?: string; error?: string }> => {
     let lastError: string | undefined;
 
@@ -909,7 +913,7 @@ async function fetchDataGoKrCorporateEvents(): Promise<{
       let endpointNotFound = false;
 
       for (const basDt of recentBasDts) {
-        const url = `${endpoint}?serviceKey=${encodedKey}&resultType=json&numOfRows=100&pageNo=1&basDt=${basDt}`;
+        const url = `${endpoint}?serviceKey=${encodedKey}&resultType=json&numOfRows=150&pageNo=1&basDt=${basDt}${extraQuery}`;
         const res = await fetch(url, { signal: AbortSignal.timeout(12000) });
         const text = await res.text();
 
@@ -966,33 +970,64 @@ async function fetchDataGoKrCorporateEvents(): Promise<{
   const errs: string[] = [];
 
   // 1) 금융위원회_주식배당정보 V2 (15043284)
+  // - basDt만 넣으면 1990~2024 과거 이력이 앞 페이지에 나오므로, 전월말/당월말/익월말/기준일 dvdnBasDt로 현재·예정 배당 조회
   try {
-    const divRes = await fetchLatestByBasDt(
-      ['https://apis.data.go.kr/1160100/GetStocDiviInfoService_V2/getDiviInfo_V2'],
-      '주식배당정보',
-      '15043284'
+    const now = new Date();
+    const monthEndYmd = (yearOffsetMonths: number) => {
+      const d = new Date(now.getFullYear(), now.getMonth() + 1 + yearOffsetMonths, 0);
+      return formatDate(d).replace(/-/g, '');
+    };
+    const divTargetDates = Array.from(
+      new Set([monthEndYmd(0), monthEndYmd(1), monthEndYmd(-1), recentBasDts[0]])
     );
-    if (divRes.error) {
-      errs.push(divRes.error);
-    } else {
-      for (const row of divRes.items) {
+
+    const divEndpoint = 'https://apis.data.go.kr/1160100/GetStocDiviInfoService_V2/getDiviInfo_V2';
+    // 먼저 가장 최근 영업일 basDt를 확인한 뒤 해당 basDt 기준으로 배당기준일별 조회
+    const probeRes = await fetchLatestByBasDt([divEndpoint], '주식배당정보', '15043284');
+    if (probeRes.error) {
+      errs.push(probeRes.error);
+    } else if (probeRes.basDt) {
+      const latestBasDt = probeRes.basDt;
+      const allDivRows: Array<Record<string, string>> = [];
+      for (const dvdnDt of divTargetDates) {
+        const url = `${divEndpoint}?serviceKey=${encodedKey}&resultType=json&numOfRows=100&pageNo=1&basDt=${latestBasDt}&dvdnBasDt=${dvdnDt}`;
+        const res = await fetch(url, { signal: AbortSignal.timeout(10000) });
+        if (!res.ok) continue;
+        const text = await res.text();
+        if (!text.trim().startsWith('{')) continue;
+        const json = JSON.parse(text) as {
+          response?: {
+            body?: { items?: { item?: Array<Record<string, string>> | Record<string, string> } | string };
+          };
+        };
+        const rawItemsContainer = json.response?.body?.items;
+        const rawItem =
+          rawItemsContainer && typeof rawItemsContainer === 'object' ? rawItemsContainer.item : undefined;
+        const rows = Array.isArray(rawItem) ? rawItem : rawItem ? [rawItem] : [];
+        allDivRows.push(...rows);
+      }
+
+      for (const row of allDivRows) {
         const name = (row.stckIssuCmpyNm ?? '').trim();
         const dt = fmtYmd(row.dvdnBasDt);
-        if (!name) continue;
+        if (!name || !dt) continue;
+        const amtNum = Number(row.stckGenrDvdnAmt ?? 0);
+        const amtLabel = Number.isFinite(amtNum) && amtNum > 0 ? ` (주당 ${amtNum.toLocaleString()}원)` : '';
+        const divType = (row.stckDvdnRcdNm ?? '배당').trim();
         covered.add('dividend');
         events.push({
-          id: `datagokr-div-${row.crno || name}-${dt ?? 'tbd'}`,
+          id: `datagokr-div-${row.crno || name}-${dt}-${row.scrsItmsKcd || '0'}`,
           category: 'dividend',
           subCategory: 'dividend_record',
           country: 'KR',
-          title: `[배당기준일] ${name}${row.stckGenrDvdnAmt ? ` (주당 ${row.stckGenrDvdnAmt}원)` : ''}`,
+          title: `[배당기준일] ${name}${amtLabel}`,
           eventDate: dt,
           eventTime: null,
           endDate: null,
           isAllDay: true,
           importance: 'medium',
           companyName: name,
-          description: `공공데이터포털 금융위원회 주식배당정보 (기준일 ${divRes.basDt ?? '-'} / 현금배당: ${row.stckGenrDvdnAmt || '-'}원, 지급일: ${row.cashDvdnPayDt || '미정'})`,
+          description: `공공데이터포털 금융위원회 주식배당정보 (${divType}${row.scrsItmsKcdNm ? ` · ${row.scrsItmsKcdNm}` : ''}, 현금배당: ${amtNum > 0 ? `${amtNum.toLocaleString()}원` : '미정'}, 지급일: ${fmtYmd(row.cashDvdnPayDt) || '미정'})`,
           source: 'data_go_kr',
           isSample: false,
         });
@@ -1000,18 +1035,18 @@ async function fetchDataGoKrCorporateEvents(): Promise<{
         const payDt = fmtYmd(row.cashDvdnPayDt);
         if (payDt) {
           events.push({
-            id: `datagokr-div-pay-${row.crno || name}-${payDt}`,
+            id: `datagokr-div-pay-${row.crno || name}-${payDt}-${row.scrsItmsKcd || '0'}`,
             category: 'dividend',
             subCategory: 'dividend_pay',
             country: 'KR',
-            title: `[배당지급일] ${name}`,
+            title: `[배당지급일] ${name}${amtLabel}`,
             eventDate: payDt,
             eventTime: null,
             endDate: null,
             isAllDay: true,
             importance: 'medium',
             companyName: name,
-            description: `공공데이터포털 금융위원회 배당금 지급일 (기준일: ${dt ?? '미정'})`,
+            description: `공공데이터포털 금융위원회 배당금 지급일 (기준일: ${dt})`,
             source: 'data_go_kr',
             isSample: false,
           });
@@ -1022,7 +1057,7 @@ async function fetchDataGoKrCorporateEvents(): Promise<{
     errs.push(`주식배당정보: ${err instanceof Error ? err.message : String(err)}`);
   }
 
-  // 2) 금융위원회_주식권리일정정보 V2 (15059609) - 증자/합병/분할/액면교체/감자/배당
+  // 2) 금융위원회_주식권리일정정보 V2 (15059609) - 증자/합병/분할/액면교체/감자/총회 등
   try {
     const righRes = await fetchLatestByBasDt(
       [
@@ -1036,34 +1071,37 @@ async function fetchDataGoKrCorporateEvents(): Promise<{
       errs.push(righRes.error);
     } else {
       for (const row of righRes.items) {
-        const name = (row.stckIssuCmpyNm ?? row.issuCmpyNm ?? row.isuNm ?? row.korSecnNm ?? '').trim();
-        const reason = (row.rghExrcRsnCdNm ?? row.righExerReasCdNm ?? '권리행사').trim();
-        const dt = fmtYmd(row.rghExrcSttDt ?? row.righExerSttDt ?? row.righExerBgnDt ?? row.basDt ?? row.basDd);
-        const endDt = fmtYmd(row.rghExrcEndDt ?? row.righExerEndDt);
-        if (!name) continue;
+        const name = (row.stckIssuCmpyNm ?? row.scrsIssuMnbdCdNm ?? row.issuCmpyNm ?? '').trim();
+        const issuReason = (row.stckIssuRcdNm ?? '').trim();
+        const exertType = (row.rgtExertRcdNm ?? row.rghExrcRsnCdNm ?? row.righExerReasCdNm ?? '권리행사').trim();
+        const reason = issuReason && issuReason !== '기타' ? `${issuReason} · ${exertType}` : exertType;
+        const dt = fmtYmd(row.rgtExertSttgDt ?? row.rghExrcSttDt ?? row.righExerSttDt ?? row.basDt);
+        const endDt = fmtYmd(row.rgtExertEdDt ?? row.rghExrcEndDt ?? row.righExerEndDt);
+        if (!name || !dt) continue;
 
         let category: EventCategory = 'corporate_action';
         let subCategory = 'merger';
-        if (reason.includes('유상')) {
+        const combined = `${issuReason} ${exertType}`;
+        if (combined.includes('유상')) {
           category = 'capital_increase';
           subCategory = 'paid_in_capital';
-        } else if (reason.includes('무상')) {
+        } else if (combined.includes('무상')) {
           category = 'capital_increase';
           subCategory = 'bonus_issue';
-        } else if (reason.includes('배당')) {
+        } else if (combined.includes('배당')) {
           category = 'dividend';
           subCategory = 'dividend_record';
-        } else if (reason.includes('액면')) {
+        } else if (combined.includes('액면')) {
           category = 'corporate_action';
           subCategory = 'par_value_change';
-        } else if (reason.includes('감자') || reason.includes('자본감소')) {
+        } else if (combined.includes('감자') || combined.includes('자본감소')) {
           category = 'corporate_action';
           subCategory = 'capital_reduction';
         }
         covered.add(category);
 
         events.push({
-          id: `datagokr-righ-${row.crno || name}-${reason}-${dt ?? 'tbd'}`,
+          id: `datagokr-righ-${row.crno || name}-${row.stckIssuRcd || issuReason}-${row.rgtExertRcd || exertType}-${dt}`,
           category,
           subCategory,
           country: 'KR',
